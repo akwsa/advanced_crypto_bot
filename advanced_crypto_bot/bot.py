@@ -2249,10 +2249,42 @@ class AdvancedCryptoBot:
         except Exception as e:
             logger.error(f"❌ Failed to save signal notification filter: {e}")
 
-    def _signal_passes_notification_filter(self, recommendation: str) -> bool:
-        """Return True if an automatic/background signal alert may be pushed to Telegram."""
+    def _has_open_position(self, pair: str) -> bool:
+        """Return True if an OPEN trade exists for this pair for the admin/owner user.
+
+        Used to decide whether a HOLD signal is meaningful (user actually holds
+        the coin) or noise (user has no position, so "hold" means nothing).
+        """
+        try:
+            user_id = (Config.ADMIN_IDS[0] if getattr(Config, "ADMIN_IDS", None) else None)
+            if user_id is None:
+                return False
+            open_trades = self.db.get_trades_for_pair(user_id, pair)
+            for trade in open_trades:
+                status = trade["status"] if hasattr(trade, "keys") else trade.get("status")
+                if status == "OPEN":
+                    return True
+            return False
+        except Exception as e:
+            logger.debug(f"⚠️ _has_open_position check failed for {pair}: {e}")
+            return False
+
+    def _signal_passes_notification_filter(self, recommendation: str, pair: str = None) -> bool:
+        """Return True if an automatic/background signal alert may be pushed to Telegram.
+
+        Policy (2026-11-28):
+        - Only STRONG_BUY / STRONG_SELL are notified (plain BUY/SELL suppressed).
+        - HOLD is notified ONLY if the user currently holds a position in that pair.
+        - Anything else (plain BUY, SELL, or HOLD with no position) is suppressed.
+        """
         rec = (recommendation or '').upper()
-        return rec in ('BUY', 'STRONG_BUY', 'SELL', 'STRONG_SELL')
+        if rec in ('STRONG_BUY', 'STRONG_SELL'):
+            return True
+        if rec == 'HOLD':
+            if not pair:
+                return False
+            return self._has_open_position(pair)
+        return False
 
     async def _set_signal_notification_filter_cmd(self, update, context, mode: str):
         """Shared handler for admin-only signal notification filter changes."""
@@ -2757,11 +2789,11 @@ class AdvancedCryptoBot:
                     logger.debug(f"🔇 Skipping {pair} initial signal: HOLD with low confidence ({confidence:.1%})")
                     return  # Don't send useless HOLD signal
 
-                # Honor /signal_notif filter (buy/sell/actionable/all)
-                if not self._signal_passes_notification_filter(recommendation):
+                # Honor STRONG-only + position-aware HOLD policy
+                if not self._signal_passes_notification_filter(recommendation, pair):
                     logger.info(
                         f"🎯 Initial signal alert filtered out for {pair}: {recommendation} "
-                        f"(filter={getattr(self, 'signal_notification_filter', 'all')})"
+                        f"(policy=strong_only_plus_held_hold)"
                     )
                     return
 
@@ -2897,11 +2929,11 @@ class AdvancedCryptoBot:
                     logger.debug(f"🔇 Skipping {pair} signal: HOLD with low confidence ({confidence:.1%})")
                     return  # Don't send useless HOLD signal
 
-                # Honor /signal_notif filter (buy/sell/actionable/all)
-                if not self._signal_passes_notification_filter(recommendation):
+                # Honor STRONG-only + position-aware HOLD policy
+                if not self._signal_passes_notification_filter(recommendation, pair):
                     logger.info(
                         f"🎯 Background initial signal filtered out for {pair}: {recommendation} "
-                        f"(filter={getattr(self, 'signal_notification_filter', 'all')})"
+                        f"(policy=strong_only_plus_held_hold)"
                     )
                     return
 
