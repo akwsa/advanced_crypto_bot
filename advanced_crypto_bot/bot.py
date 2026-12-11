@@ -232,8 +232,8 @@ class AdvancedCryptoBot:
         self.trading_engine = TradingEngine(self.db, self.ml_model)
         self.risk_manager = RiskManager(self.db)
         self.portfolio_manager = Portfolio(self.db)  # FIX: renamed from self.portfolio to avoid name collision with portfolio() command handler
-        self.price_monitor = PriceMonitor(self.db)  # Initialize price monitor
         self.indodax = IndodaxAPI()  # Initialize Indodax API
+        self.price_monitor = PriceMonitor(self.db, orderbook=self.indodax.get_orderbook_async)
         self.price_poller = PricePoller(self)  # Initialize REST API poller
 
         # NEW: Signal Quality Analyzer

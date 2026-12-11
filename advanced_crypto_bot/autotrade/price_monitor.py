@@ -6,6 +6,10 @@
 from datetime import datetime
 from core.config import Config
 import logging
+import time
+
+from autotrade.paper_equity import is_paper_trade
+from autotrade.paper_quick_exit import evaluate_paper_exit
 
 logger = logging.getLogger(__name__)
 
@@ -22,8 +26,9 @@ class PriceMonitor:
     - Trailing stop activation and triggers
     """
 
-    def __init__(self, db, bot_app=None, subscribers=None):
+    def __init__(self, db, bot_app=None, subscribers=None, *, orderbook=None):
         self.db = db
+        self._quick_exit_orderbook = orderbook
         self.bot_app = bot_app
         self.subscribers = subscribers or {}
         self.price_levels = {}  # Track SL/TP levels for each position
@@ -132,8 +137,10 @@ class PriceMonitor:
             # Check Stop Loss (if not already hit trailing stop)
             if not hit_type and current_price <= level['stop_loss']:
                 hit_type = 'STOP_LOSS'
+            if not hit_type and await self._try_paper_quick_exit(key, level, current_price):
+                continue
             # Check Partial Take Profit 1 (first target - sell 50%)
-            elif not hit_type and not level.get('partial_1_triggered', False) and current_price >= level.get('take_profit_1', 0):
+            if not hit_type and not level.get('partial_1_triggered', False) and current_price >= level.get('take_profit_1', 0):
                 hit_type = 'PARTIAL_TP_1'
                 level['partial_1_triggered'] = True
             # Check Partial Take Profit 2 (final target - sell remaining 50%)
@@ -293,6 +300,56 @@ f"• SL at `{level['stop_loss']:,.0f}` (-{((entry_price - level['stop_loss'])/e
                     f"📉 Drop alert {threshold}% for {level['pair']}: "
                     f"Entry={entry_price:,.0f}, Current={current_price:,.0f}, Drop=-{drop_pct:.1f}%"
                 )
+
+    async def _try_paper_quick_exit(self, key, level, current_price):
+        if self._quick_exit_orderbook is None or Config.AUTO_TRADE_DRY_RUN is not True:
+            return False
+        pair = level['pair']
+        if not pair.lower().replace('_', '').replace('/', '').endswith('idr'):
+            return False
+        # Check only potentially profitable positions and cap fetches per position.
+        now = time.monotonic()
+        if current_price <= level['entry_price'] or now < level.get('quick_exit_retry_at', 0):
+            return False
+        level['quick_exit_retry_at'] = now + 15
+        trade_id = level['trade_id']
+        try:
+            trade = self.db.get_trade(trade_id)
+            if not trade:
+                return False
+            trade = dict(trade)
+            if trade['status'] != 'OPEN' or trade['type'] != 'BUY' or not is_paper_trade(trade):
+                return False
+            paused, hold = self.db.get_trading_hold()
+            if paused or hold is not None:
+                return False
+            book = await self._quick_exit_orderbook(pair, limit=20)
+            if (Config.AUTO_TRADE_DRY_RUN is not True or self.price_levels.get(key) is not level
+                    or level.get('triggered')):
+                return False
+            result = evaluate_paper_exit(trade, book, time.time(), Config.TRADING_FEE_RATE)
+            logger.info("[DRYRUN_NET_EXIT] %s %s net_idr=%.2f net_pct=%.3f",
+                        pair, result.reason, result.net, 100*result.net_fraction)
+            if result.reason != "eligible":
+                return False
+            closed = self.db.close_trade(
+                trade_id, sell_price=result.fill_price, sell_amount=result.amount,
+                pnl=result.net, order_id=f"DRY-PM-{trade_id}-NET_PROFIT",
+                reason="NET_PROFIT", expected_paper_amount=result.amount,
+            )
+            if not closed:
+                logger.info("[DRYRUN_NET_EXIT] %s close rejected by atomic paper guard", pair)
+                return False
+            self.remove_price_level(level['user_id'], trade_id)
+            await self._send_notification({
+                'type': 'DRYRUN_NET_PROFIT', 'level': level,
+                'message': (f"🧪 DryRun: {pair} ditutup penuh\n"
+                            f"Laba bersih simulasi: Rp{result.net:,.0f} ({100*result.net_fraction:.2f}%)"),
+            })
+            return True
+        except Exception as exc:
+            logger.warning("[DRYRUN_NET_EXIT] %s skipped: %s", pair, type(exc).__name__)
+            return False
 
     async def _execute_auto_sell(self, level, current_price, hit_type):
         """Execute auto-sell when SL/TP is hit with partial take profit support"""

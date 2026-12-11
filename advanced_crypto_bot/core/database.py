@@ -771,7 +771,7 @@ class Database:
             ''', (user_id, date, total_trades, winning_trades,
                   losing_trades, total_pnl, win_rate))
 
-    def close_trade(self, trade_id, close_price=None, pnl=None, pnl_pct=None, sell_price=None, sell_amount=None, order_id=None, reason=None):
+    def close_trade(self, trade_id, close_price=None, pnl=None, pnl_pct=None, sell_price=None, sell_amount=None, order_id=None, reason=None, *, expected_paper_amount=None):
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
@@ -794,6 +794,21 @@ class Database:
             except (TypeError, ValueError):
                 entry_price = None
             current_amount = float(trade['amount'] or 0)
+            if expected_paper_amount is not None:
+                from autotrade.paper_equity import is_paper_trade
+
+                if (current_amount != expected_paper_amount or sell_amount != current_amount
+                        or not is_paper_trade(dict(trade)) or trade["type"] != "BUY"):
+                    return False
+                if cursor.execute(
+                    "SELECT 1 FROM app_settings WHERE key='auto_trade_dry_run' AND value='true'"
+                ).fetchone() is None or cursor.execute(
+                    "SELECT 1 FROM app_settings WHERE (key='autotrade_operator_pause' AND value='1') "
+                    "OR (key='autotrade_drawdown_owner' AND value <> '')"
+                ).fetchone() is not None or cursor.execute(
+                    "SELECT 1 FROM paper_drawdown_ledger WHERE user_id=?", (trade["user_id"],)
+                ).fetchone() is None:
+                    return False
             effective_amount = float(sell_amount if sell_amount is not None else current_amount)
             if current_amount <= 0 or effective_amount <= 0:
                 logger.warning(f"Invalid close amount for trade {trade_id}: current={current_amount}, sell={effective_amount}")
