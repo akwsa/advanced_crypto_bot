@@ -335,7 +335,7 @@ class TestSignalNotificationControls(unittest.IsolatedAsyncioTestCase):
                 bot,
                 "btcidr",
                 signal={
-                    "recommendation": "BUY",
+                    "recommendation": "STRONG_BUY",
                     "ml_confidence": 0.8,
                     "price": 100,
                 },
