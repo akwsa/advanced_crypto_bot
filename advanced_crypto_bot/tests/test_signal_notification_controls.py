@@ -48,6 +48,12 @@ class TestSignalNotificationControls(unittest.IsolatedAsyncioTestCase):
         bot.signal_near_miss = AsyncMock()
         return bot
 
+    def setUp(self):
+        from unittest.mock import AsyncMock
+        gate = patch("autotrade.runtime.check_automatic_signal_alert", AsyncMock(return_value=(True, "")))
+        gate.start()
+        self.addCleanup(gate.stop)
+
     async def test_signal_off_disables_and_persists_automatic_notifications(self):
         bot = self._bot_for_signal_command()
         context = SimpleNamespace(args=["off"])

@@ -757,7 +757,7 @@ class SmartProfitHunter:
 ⏰ {datetime.now().strftime('%H:%M:%S')}
         """
         
-        await self.send_notification(buy_message)
+        logger.debug("[HUNTER_PREORDER_NOT_PUSHED] %s", pair)
         
         order_id = self.create_buy_order(pair_id, entry_price, coin_amount)
         

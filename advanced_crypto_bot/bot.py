@@ -70,9 +70,9 @@ from autotrade.trading_engine import TradingEngine
 from autotrade.risk_manager import RiskManager
 from autotrade.portfolio import Portfolio
 from autotrade.price_monitor import PriceMonitor
+from signals.telegram_alert_policy import check_automatic_signal_alert, collect_alert_history
 from autotrade.runtime import (
     is_strong_telegram_signal,
-    check_telegram_order_flow,
     analyze_market_intelligence,
     check_trading_opportunity,
     detect_market_regime,
@@ -1922,6 +1922,8 @@ class AdvancedCryptoBot:
         except Exception as e:
             logger.warning(f"⚠️ Could not register Telegram bot commands: {e}")
         
+        self._create_background_task(collect_alert_history(self.shutdown_event))
+
         # Auto-refresh watchlist untuk semua admin users saat startup
         # Ini memastikan watchlist selalu up-to-date dengan volume real-time Indodax
         if self.is_trading:
@@ -2271,7 +2273,7 @@ class AdvancedCryptoBot:
         text = (
             f"✅ <b>Filter notifikasi sinyal disetel</b>\n\n"
             f"Mode tersimpan (lama): <b>{label}</b>\n"
-            f"Notifikasi otomatis: <b>{on_off}</b> (hanya STRONG_BUY dan STRONG_SELL)\n\n"
+            f"Notifikasi otomatis: <b>{on_off}</b> (hanya STRONG_BUY dan STRONG_SELL) untuk top 10 volume IDR, setelah riwayat transaksi dikonfirmasi\n\n"
             f"<i>Ini hanya memengaruhi notifikasi sinyal otomatis. "
             f"Command manual seperti /signal, /signal buy, /signal sell "
             f"(alias /signal_buy dan /signal_sell) tetap menampilkan apa pun.</i>\n\n"
@@ -2766,8 +2768,8 @@ class AdvancedCryptoBot:
                     return
 
                 if send_to_telegram:
-                    allow, flow = await check_telegram_order_flow(pair, recommendation)
-                    if not allow:
+                    allow, flow = await check_automatic_signal_alert(pair, signal)
+                    if not allow or not self._are_signal_notifications_enabled():
                         return
                     text = self._format_signal_message_html(signal) + flow
                     await self._send_signal_message_with_actions(update, context, signal, text=text)
@@ -2909,8 +2911,8 @@ class AdvancedCryptoBot:
                     return
 
                 if send_to_telegram:
-                    allow, flow = await check_telegram_order_flow(pair, recommendation)
-                    if not allow:
+                    allow, flow = await check_automatic_signal_alert(pair, signal)
+                    if not allow or not self._are_signal_notifications_enabled():
                         return
                     text = self._format_signal_message_html(signal) + flow
                     try:
@@ -10590,8 +10592,7 @@ Contoh: <code>/signal BTCIDR</code>
                     return  # Throttle updates
             self.last_price_update[pair] = datetime.now()
 
-            # Send update to subscribers
-            self._create_background_task(self._send_price_update(pair))
+            # Generic price ticks are not trading signals and are not pushed to Telegram.
             
         except Exception as e:
             logger.error(f"Error processing price update for {pair}: {e}")

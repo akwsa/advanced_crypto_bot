@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 import requests
 
+from signals.telegram_alert_policy import check_automatic_signal_alert
 from signals.telegram_order_flow import check_telegram_order_flow, needs_order_flow
 
 from core.config import Config
@@ -492,7 +493,7 @@ async def _notify_autotrade_signal(bot, pair, signal):
             f"(policy=strong_only); trade logic still proceeds"
         )
     if _signal_notifications_enabled(bot) and notif_filter_pass:
-        allow, flow = await check_telegram_order_flow(pair, signal["recommendation"])
+        allow, flow = await check_automatic_signal_alert(pair, signal)
         if not allow or not _signal_notifications_enabled(bot):
             return
         signal_text = bot._format_signal_message_html(signal) + flow
@@ -586,7 +587,7 @@ async def monitor_strong_signal(bot, pair, signal=None):
             return
         bot._last_signal_checks[pair_key] = now
 
-    allow, flow = await check_telegram_order_flow(pair, recommendation)
+    allow, flow = await check_automatic_signal_alert(pair, signal)
     if not allow:
         return
 
@@ -1459,7 +1460,7 @@ async def _check_trading_opportunity_locked(bot, pair, pair_key, signal):
 🆔 Trade ID: `{trade_id}`
 📋 Order ID: `{simulated_order_id}`
 """
-                await bot._broadcast_to_subscribers(pair, text)
+                logger.debug("[PAPER_RECEIPT_NOT_PUSHED] %s", pair)
                 logger.info(f"🧪 [DRY RUN] Filled LIMIT BUY for {pair}: {amount} @ {float(fill_price):,.0f} (limit {entry_zone_price:,.0f})")
                 return
 
@@ -1512,7 +1513,7 @@ async def _check_trading_opportunity_locked(bot, pair, pair_key, signal):
 🤖 Confidence: {confidence:.0%}
 📋 Order ID: `{simulated_order_id}`
 """
-            await bot._broadcast_to_subscribers(pair, text)
+            logger.debug("[PAPER_RECEIPT_NOT_PUSHED] %s", pair)
             logger.info(f"🧪 [DRY RUN] Simulated LIMIT BUY for {pair}: {amount} @ {entry_zone_price:,.0f} (market was {current_price:,.0f})")
         else:
             if not Config.IS_API_KEY_CONFIGURED:
@@ -1991,7 +1992,7 @@ async def execute_auto_sell(bot, pair, signal, current_price, user_id, is_dry_ru
 🤖 Signal: {signal['recommendation']}
 🆔 Trade ID: `{trade_id}`
 """
-                await bot._broadcast_to_subscribers(pair, text)
+                logger.debug("[PAPER_RECEIPT_NOT_PUSHED] %s", pair)
                 logger.info(f"🧪 [DRY RUN] Simulated SELL for {pair}: {amount} @ {sell_price}, P&L={pnl_pct:+.2f}%")
                 _record_trade_outcome_to_kelly(bot, pair, pnl_pct)
             else:

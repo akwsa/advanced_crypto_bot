@@ -291,7 +291,7 @@ class UltraConservativeHunter:
 
 ⏰ {datetime.now().strftime('%H:%M:%S')}
         """
-        await self.notify(msg)
+        logger.debug("[HUNTER_PREORDER_NOT_PUSHED] %s", opp["pair"])
 
         order_id = self.buy(opp['pair_id'], opp['price'], coin_amt)
 

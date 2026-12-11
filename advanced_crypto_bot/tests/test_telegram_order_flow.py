@@ -81,7 +81,7 @@ async def test_autotrade_risk_path_does_not_wait_for_order_flow(monkeypatch):
         gate_finished.set()
         return False, ""
 
-    monkeypatch.setattr(runtime, "check_telegram_order_flow", gate)
+    monkeypatch.setattr(runtime, "check_automatic_signal_alert", gate)
     sender = AsyncMock()
     risk = Mock(return_value=(False, "test risk stop"))
     bot = SimpleNamespace(
@@ -112,7 +112,7 @@ async def test_watched_alert_blocks_rejection_then_includes_confirmed_summary(mo
     from autotrade import runtime
 
     gate = AsyncMock(side_effect=[(False, ""), (True, "\nORDER FLOW SUMMARY")])
-    monkeypatch.setattr(runtime, "check_telegram_order_flow", gate)
+    monkeypatch.setattr(runtime, "check_automatic_signal_alert", gate)
     monkeypatch.setattr(runtime.Config, "ADMIN_IDS", [123])
     post = Mock(return_value=SimpleNamespace(status_code=200, text="ok"))
     monkeypatch.setattr(runtime.requests, "post", post)
