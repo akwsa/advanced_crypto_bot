@@ -17,6 +17,8 @@ from datetime import datetime, timedelta
 import pandas as pd
 import requests
 
+from signals.telegram_order_flow import check_telegram_order_flow, needs_order_flow
+
 from core.config import Config
 from core.profit_optimizer import evaluate_autotrade_setup, scale_take_profit_targets
 from core.utils import Utils
@@ -477,6 +479,71 @@ def _auto_promote_pair(bot, pair):
         logger.info(f"🚀 [AUTO-PROMOTE] {pair} added to auto_trade_pairs on BUY signal (DRY RUN)")
 
 
+def _observe_signal_alert(future):
+    if not future.cancelled() and future.exception() is not None:
+        logger.error("Order-flow alert failed: %s", type(future.exception()).__name__)
+
+
+async def _notify_autotrade_signal(bot, pair, signal):
+    notif_filter_pass = is_strong_telegram_signal(signal["recommendation"])
+    if not notif_filter_pass:
+        logger.info(
+            f"🎯 Auto-trade signal notification filtered out for {pair}: {signal['recommendation']} "
+            f"(policy=strong_only); trade logic still proceeds"
+        )
+    if _signal_notifications_enabled(bot) and notif_filter_pass:
+        allow, flow = await check_telegram_order_flow(pair, signal["recommendation"])
+        if not allow or not _signal_notifications_enabled(bot):
+            return
+        signal_text = bot._format_signal_message_html(signal) + flow
+        # Build safe Scalper-only action buttons (BUY/SELL) for auto-trade signal alerts.
+        # See docs/telegram-scalper-signal-safety.md.
+        try:
+            action_markup = bot._build_signal_action_markup(signal)
+        except Exception as e:  # noqa: BLE001
+            action_markup = None
+            logger.debug(f"⚠️ Failed to build signal action markup for {pair}: {e}")
+
+        for admin_id in Config.ADMIN_IDS:
+            try:
+                kwargs = {
+                    "chat_id": admin_id,
+                    "text": signal_text,
+                    "parse_mode": "HTML",
+                }
+                if action_markup is not None:
+                    kwargs["reply_markup"] = action_markup
+
+                # FIX 2026-06-07 v2: Detect event-loop mismatch and reschedule
+                # on main Telegram loop. When check_trading_opportunity runs
+                # inside the SignalQueue worker's asyncio event loop, the PTB
+                # bot HTTP client is bound to the main loop — await fails with
+                # "bound to a different event loop".
+                try:
+                    await bot.app.bot.send_message(**kwargs)
+                except RuntimeError as runtime_err:
+                    if 'different event loop' in str(runtime_err).lower() or \
+                       'different loop' in str(runtime_err).lower():
+                        # Reschedule on main Telegram loop (fire-and-forget for notification)
+                        import asyncio as _asyncio
+                        _loop = getattr(bot, '_telegram_loop', None)
+                        if _loop and not _loop.is_closed():
+                            _asyncio.run_coroutine_threadsafe(
+                                bot.app.bot.send_message(**kwargs),
+                                _loop
+                            )
+                            logger.info(
+                                "📢 Signal notification rescheduled on main loop for admin %s (%s)",
+                                admin_id, pair
+                            )
+                            continue
+                    raise
+                logger.info(f"📢 Signal notification sent to admin {admin_id} for {pair}")
+            except Exception as e:
+                logger.error(f"❌ Failed to send signal notification: {e}")
+    else:
+        logger.info(f"🔕 Auto-trade signal notification skipped for {pair}: notifications OFF")
+
 async def monitor_strong_signal(bot, pair, signal=None):
     """Monitor watched pairs and send strong-signal alerts."""
     if not _is_watched(bot, pair):
@@ -507,6 +574,8 @@ async def monitor_strong_signal(bot, pair, signal=None):
         )
         return
 
+    if not _signal_notifications_enabled(bot):
+        return
     now = datetime.now()
     with _get_runtime_state_lock(bot):
         if not hasattr(bot, "_last_signal_checks"):
@@ -516,6 +585,10 @@ async def monitor_strong_signal(bot, pair, signal=None):
         if last_check and now - last_check < timedelta(minutes=SIGNAL_CHECK_COOLDOWN_MINUTES):
             return
         bot._last_signal_checks[pair_key] = now
+
+    allow, flow = await check_telegram_order_flow(pair, recommendation)
+    if not allow:
+        return
 
     signal_key = f"{pair_key}_{recommendation}"
     with _get_runtime_state_lock(bot):
@@ -528,7 +601,7 @@ async def monitor_strong_signal(bot, pair, signal=None):
             return
         bot._notification_cooldown[signal_key] = now
 
-    signal_text = bot._format_signal_message_html(signal)
+    signal_text = bot._format_signal_message_html(signal) + flow
 
     # Build safe Scalper-only action buttons (BUY/SELL) bila pair officially listed
     # di Indodax dan memenuhi safety policy balance/scalper-position.
@@ -779,61 +852,22 @@ async def _check_trading_opportunity_locked(bot, pair, pair_key, signal):
         last_ml_update = getattr(bot, "last_ml_update", {})
         last_ml_update[pair_key] = now
         bot.last_ml_update = last_ml_update
-    signal_text = bot._format_signal_message_html(signal)
-    notif_filter_pass = is_strong_telegram_signal(signal["recommendation"])
-    if not notif_filter_pass:
-        logger.info(
-            f"🎯 Auto-trade signal notification filtered out for {pair}: {signal['recommendation']} "
-            f"(policy=strong_only); trade logic still proceeds"
-        )
-    if _signal_notifications_enabled(bot) and notif_filter_pass:
-        # Build safe Scalper-only action buttons (BUY/SELL) for auto-trade signal alerts.
-        # See docs/telegram-scalper-signal-safety.md.
-        try:
-            action_markup = bot._build_signal_action_markup(signal)
-        except Exception as e:  # noqa: BLE001
-            action_markup = None
-            logger.debug(f"⚠️ Failed to build signal action markup for {pair}: {e}")
-
-        for admin_id in Config.ADMIN_IDS:
+    if needs_order_flow(pair):
+        # Network and Telegram I/O stay on the Telegram loop, never on the order path.
+        loop = getattr(bot, "_telegram_loop", None)
+        if (_signal_notifications_enabled(bot)
+                and is_strong_telegram_signal(signal["recommendation"])
+                and loop and loop.is_running()):
+            coroutine = _notify_autotrade_signal(bot, pair, dict(signal))
             try:
-                kwargs = {
-                    "chat_id": admin_id,
-                    "text": signal_text,
-                    "parse_mode": "HTML",
-                }
-                if action_markup is not None:
-                    kwargs["reply_markup"] = action_markup
-
-                # FIX 2026-06-07 v2: Detect event-loop mismatch and reschedule
-                # on main Telegram loop. When check_trading_opportunity runs
-                # inside the SignalQueue worker's asyncio event loop, the PTB
-                # bot HTTP client is bound to the main loop — await fails with
-                # "bound to a different event loop".
-                try:
-                    await bot.app.bot.send_message(**kwargs)
-                except RuntimeError as runtime_err:
-                    if 'different event loop' in str(runtime_err).lower() or \
-                       'different loop' in str(runtime_err).lower():
-                        # Reschedule on main Telegram loop (fire-and-forget for notification)
-                        import asyncio as _asyncio
-                        _loop = getattr(bot, '_telegram_loop', None)
-                        if _loop and not _loop.is_closed():
-                            _asyncio.run_coroutine_threadsafe(
-                                bot.app.bot.send_message(**kwargs),
-                                _loop
-                            )
-                            logger.info(
-                                "📢 Signal notification rescheduled on main loop for admin %s (%s)",
-                                admin_id, pair
-                            )
-                            continue
-                    raise
-                logger.info(f"📢 Signal notification sent to admin {admin_id} for {pair}")
-            except Exception as e:
-                logger.error(f"❌ Failed to send signal notification: {e}")
+                future = asyncio.run_coroutine_threadsafe(coroutine, loop)
+            except RuntimeError:
+                coroutine.close()
+                logger.warning("Telegram loop unavailable for signal alert: %s", pair)
+            else:
+                future.add_done_callback(_observe_signal_alert)
     else:
-        logger.info(f"🔕 Auto-trade signal notification skipped for {pair}: notifications OFF")
+        await _notify_autotrade_signal(bot, pair, signal)
 
     can_trade, reason = bot.risk_manager.check_daily_loss_limit(user_id)
     if not can_trade:
@@ -899,6 +933,15 @@ async def _check_trading_opportunity_locked(bot, pair, pair_key, signal):
             logger.info(f"🚫 Entry blocked for {pair}: {gate_reason}")
             _remember_autotrade_block_reason(bot, pair, gate_reason)
             return
+
+        if is_dry_run and needs_order_flow(pair):
+            # Only a new simulated BUY needs flow confirmation. Existing exits and
+            # protective stops never wait for the public trades API.
+            flow_ok, _ = await check_telegram_order_flow(pair, "STRONG_BUY")
+            if not flow_ok:
+                logger.info("[ORDER_FLOW_PAPER_ENTRY_HELD] %s", pair)
+                _remember_autotrade_block_reason(bot, pair, "Order flow belum konfirmasi beli")
+                return
 
         market_conditions = await analyze_market_intelligence(bot, pair, current_price)
         regime = detect_market_regime(bot, pair)

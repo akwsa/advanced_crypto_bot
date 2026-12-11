@@ -72,6 +72,7 @@ from autotrade.portfolio import Portfolio
 from autotrade.price_monitor import PriceMonitor
 from autotrade.runtime import (
     is_strong_telegram_signal,
+    check_telegram_order_flow,
     analyze_market_intelligence,
     check_trading_opportunity,
     detect_market_regime,
@@ -2765,7 +2766,10 @@ class AdvancedCryptoBot:
                     return
 
                 if send_to_telegram:
-                    text = self._format_signal_message_html(signal)
+                    allow, flow = await check_telegram_order_flow(pair, recommendation)
+                    if not allow:
+                        return
+                    text = self._format_signal_message_html(signal) + flow
                     await self._send_signal_message_with_actions(update, context, signal, text=text)
                 else:
                     logger.info(f"🔕 Initial signal generated for {pair} (not pushed: notifications OFF)")
@@ -2905,7 +2909,10 @@ class AdvancedCryptoBot:
                     return
 
                 if send_to_telegram:
-                    text = self._format_signal_message_html(signal)
+                    allow, flow = await check_telegram_order_flow(pair, recommendation)
+                    if not allow:
+                        return
+                    text = self._format_signal_message_html(signal) + flow
                     try:
                         await self._send_message(update, context, text, parse_mode='HTML')
                     except Exception as e:

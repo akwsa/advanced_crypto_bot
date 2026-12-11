@@ -322,6 +322,7 @@ class TestSignalNotificationControls(unittest.IsolatedAsyncioTestCase):
         self.assertIs(chart_df, db_df)
         bot.db.get_price_history.assert_any_call("HYPEIDR", limit=200)
 
+    async def test_watched_strong_alert_does_not_format_or_send_when_notifications_off(self):
         bot = SimpleNamespace(
             signal_notifications_enabled=False,
             subscribers={123: ["btcidr"]},
@@ -342,11 +343,9 @@ class TestSignalNotificationControls(unittest.IsolatedAsyncioTestCase):
             )
 
         post.assert_not_called()
-        bot._format_signal_message_html.assert_called_once()
-        self.assertIn("btcidr", bot._last_signal_checks)
-        self.assertAlmostEqual(
-            (datetime.now() - bot._last_signal_checks["btcidr"]).total_seconds(), 0, delta=5
-        )
+        bot._format_signal_message_html.assert_not_called()
+        self.assertNotIn("btcidr", bot._last_signal_checks)
+        self.assertFalse(bot._notification_cooldown)
 
     async def test_autotrade_signal_notification_is_suppressed_but_flow_continues(self):
         sent_messages = []

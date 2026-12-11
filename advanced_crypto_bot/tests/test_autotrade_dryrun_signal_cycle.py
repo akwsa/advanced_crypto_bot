@@ -131,6 +131,24 @@ class TestAutoTradeDryRunSignalCycle(unittest.IsolatedAsyncioTestCase):
              patch("autotrade.runtime.evaluate_autotrade_setup", Mock(return_value=optimization)):
             await check_trading_opportunity(bot, pair, signal=signal)
 
+    async def test_order_flow_gates_paper_buy_but_never_blocks_exit(self):
+        for confirmation, expected in ((False, 0), (True, 1)):
+            with self.subTest(confirmation=confirmation):
+                bot, db, optimization = self._make_dryrun_bot("xrpidr")
+                buy = {"pair": "xrpidr", "recommendation": "STRONG_BUY",
+                       "ml_confidence": 0.8, "price": 100.0, "indicators": {}}
+                with patch("autotrade.runtime.check_telegram_order_flow",
+                           AsyncMock(return_value=(confirmation, ""))) as gate:
+                    await self._run_dryrun_signal(bot, "xrpidr", buy, optimization)
+                gate.assert_awaited_once_with("xrpidr", "STRONG_BUY")
+                self.assertEqual(len(db.get_open_trades(123)), expected)
+                if expected:
+                    sell = dict(buy, recommendation="STRONG_SELL", price=105.0)
+                    with patch("autotrade.runtime.check_telegram_order_flow", AsyncMock()) as gate:
+                        await self._run_dryrun_signal(bot, "xrpidr", sell, optimization)
+                    gate.assert_not_awaited()
+                    self.assertEqual(db.get_open_trades(123), [])
+
     async def test_duplicate_filtered_signal_does_not_open_dryrun_trade(self):
         bot, db, optimization = self._make_dryrun_bot("btcidr")
 
