@@ -121,8 +121,16 @@ class PricePoller:
         for pair in Config.WATCH_PAIRS:
             all_pairs.add(pair.lower().strip())
 
-        # Remove invalid/blacklisted pairs
-        valid_pairs = all_pairs - self.invalid_pairs
+        universe = getattr(self.bot, "_liquid_universe", None)
+        protected = set()
+        if universe is not None:
+            from core.liquid_universe import monitored_pairs
+            protected = self.bot._get_protected_market_pairs()
+            # BTC supplies overall market context even when not eligible for entry.
+            all_pairs = monitored_pairs(universe.current(), protected) | {"btcidr"}
+
+        # An invalid cache is not allowed to remove protection from open exposure.
+        valid_pairs = (all_pairs - self.invalid_pairs) | protected
 
         # Log if any pairs were filtered out (rate limited)
         filtered_pairs = all_pairs - valid_pairs

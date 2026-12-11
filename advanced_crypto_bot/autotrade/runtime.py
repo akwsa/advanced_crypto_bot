@@ -913,6 +913,10 @@ async def _check_trading_opportunity_locked(bot, pair, pair_key, signal):
     confidence = float(signal.get("ml_confidence", 0.5) or 0.5)
 
     if signal["recommendation"] in ["BUY", "STRONG_BUY"]:
+        universe = getattr(bot, "_liquid_universe", None)
+        if universe is not None and not universe.allows(pair):
+            logger.info("[LIQUID_TOP10] new BUY skipped for %s: outside current ranking", pair)
+            return
         # Authoritative pre-entry gate. Previously this runtime bypassed
         # TradingEngine.should_execute_trade(), so real entries could ignore
         # 2026-06-12: Pair loss-streak gate + temporary blacklist.

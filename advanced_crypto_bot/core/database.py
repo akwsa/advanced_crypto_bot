@@ -1249,6 +1249,16 @@ class Database:
             ''', (order_id, pair, user_id, trade_type, limit_price, amount, total, trade_id, notes))
             return cursor.lastrowid
 
+    def get_exposure_pairs(self, user_id=None):
+        """Read positions and pending orders together, independently of watchlists."""
+        with self.get_connection() as conn:
+            predicate = " AND user_id = ?" if user_id is not None else ""
+            params = (user_id,user_id) if user_id is not None else ()
+            return {r[0] for r in conn.execute(
+                "SELECT pair FROM trades WHERE status='OPEN'" + predicate
+                + " UNION SELECT pair FROM pending_orders WHERE status='PENDING'" + predicate, params
+            ) if r[0]}
+
     def get_pending_orders(self, pair=None, status='PENDING'):
         """Get pending limit orders."""
         with self.get_connection() as conn:

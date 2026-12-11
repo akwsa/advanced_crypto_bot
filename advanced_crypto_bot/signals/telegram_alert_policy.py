@@ -69,7 +69,10 @@ class AlertHistory:
         self.fetched_at = {}
 
     def update_rank(self, payload):
-        pairs = choose_top_pairs(payload)
+        return self.set_ranked_pairs(choose_top_pairs(payload))
+
+    def set_ranked_pairs(self, pairs):
+        pairs = tuple(dict.fromkeys(pair_key(p) for p in pairs if p))[:TOP_LIMIT]
         with self.lock:
             changed = pairs != self.top
             self.top = pairs
@@ -132,11 +135,12 @@ def _get(session, route):
     return response.json()
 
 
-def _collect_round(shutdown):
+def _collect_round(shutdown, rank_provider=None):
     # All requests are public, sequential and bounded; no exchange credentials.
     with requests.Session() as session:
         try:
-            ranking = history.update_rank(_get(session, "summaries"))
+            ranking = (history.update_rank(_get(session, "summaries")) if rank_provider is None
+                       else history.set_ranked_pairs(rank_provider()))
         except FEED_ERRORS:
             logger.warning("[TELEGRAM_MARKET_FEED] ranking unavailable")
             return
@@ -149,9 +153,9 @@ def _collect_round(shutdown):
                 logger.info("[TELEGRAM_MARKET_FEED] history update unavailable for %s", key)
 
 
-async def collect_alert_history(shutdown):
+async def collect_alert_history(shutdown, rank_provider=None):
     while not shutdown.is_set():
-        await asyncio.to_thread(_collect_round, shutdown)
+        await asyncio.to_thread(_collect_round, shutdown, rank_provider)
         await asyncio.sleep(INTERVAL)
 
 

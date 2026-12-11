@@ -234,6 +234,10 @@ class AdvancedCryptoBot:
         self.portfolio_manager = Portfolio(self.db)  # FIX: renamed from self.portfolio to avoid name collision with portfolio() command handler
         self.indodax = IndodaxAPI()  # Initialize Indodax API
         self.price_monitor = PriceMonitor(self.db, orderbook=self.indodax.get_orderbook_async)
+        from core.liquid_universe import LiquidUniverse
+        self._liquid_universe = LiquidUniverse()
+        self._liquid_rank_lock = asyncio.Lock()
+        self._protected_pair_cache = {}
         self.price_poller = PricePoller(self)  # Initialize REST API poller
 
         # NEW: Signal Quality Analyzer
@@ -554,6 +558,43 @@ class AdvancedCryptoBot:
         selected.sort(key=lambda x: float(x.get("volume", 0) or 0), reverse=True)
         return selected[:limit]
 
+    def _get_protected_market_pairs(self, user_id=None):
+        from core.liquid_universe import pair_key
+
+        try:
+            values = {pair_key(p) for p in self.db.get_exposure_pairs(user_id)}
+            values.discard("")
+            self._protected_pair_cache[user_id] = values
+        except Exception:
+            logger.warning("Exposure lookup failed; keeping last known protected pairs")
+            values = set(self._protected_pair_cache.get(user_id, ()))
+            monitor = getattr(self, "price_monitor", None)
+            if monitor:
+                values.update(pair_key(r["pair"]) for r in monitor.get_monitored_positions(user_id))
+        return values
+
+    async def _refresh_liquid_universe(self):
+        from core.liquid_universe import fetch_liquid_rank, REFRESH_SECONDS
+
+        async with self._liquid_rank_lock:
+            last, ranked = self._liquid_universe.snapshot
+            if last is not None and time.monotonic()-last < REFRESH_SECONDS:
+                return ranked
+            ranked = await asyncio.to_thread(fetch_liquid_rank, self.indodax.get_all_tickers)
+            self._liquid_universe.snapshot = (time.monotonic(), ranked)
+            logger.info("[LIQUID_TOP10] %s", ", ".join(f"{p.pair}:{p.recent_trades}/15m" for p in ranked))
+            return ranked
+
+    async def _run_liquid_rotation(self):
+        from core.liquid_universe import REFRESH_SECONDS
+
+        while not self.shutdown_event.is_set():
+            for uid in Config.ADMIN_IDS:
+                result = await self._refresh_watchlist_from_top_volume(uid)
+                if result.get("error"):
+                    logger.warning("[LIQUID_TOP10] refresh failed; retained current watchlist: %s", result["error"])
+            await asyncio.sleep(REFRESH_SECONDS)
+
     async def _refresh_watchlist_from_top_volume(
         self,
         user_id: int,
@@ -583,6 +624,24 @@ class AdvancedCryptoBot:
             return result
         
         try:
+            if getattr(self, "_liquid_universe", None) is not None:
+                ranked = await self._refresh_liquid_universe()
+                top_pairs = [r.pair for r in ranked[:limit]]
+                # Fetch directly here so a DB read failure leaves stored state unchanged.
+                protected = sorted({self._normalize_pair_key(p) for p in self.db.get_exposure_pairs(user_id)} - {""})
+                combined = list(dict.fromkeys(top_pairs + protected))
+                previous = set(self.db.get_watchlist(user_id))
+                if set(combined) != previous:
+                    self.db.bulk_upsert_watchlist(user_id, combined)
+                self.subscribers[user_id] = combined
+                if self.is_trading:
+                    self.auto_trade_pairs[user_id] = combined
+                return {"active_count": len(combined), "new_pairs": list(set(combined)-previous),
+                        "deactivated_count": len(previous-set(combined)), "top_pairs":top_pairs,
+                        "top_volumes": {r.pair:r.volume for r in ranked},
+                        "recent_trades": {r.pair:r.recent_trades for r in ranked},
+                        "protected":protected, "error":None}
+
             # 1. Fetch real-time ticker data dari Indodax
             tickers = self.indodax.get_all_tickers()
             if not tickers:
@@ -784,6 +843,10 @@ class AdvancedCryptoBot:
 
     def _get_active_signal_pairs(self):
         """Return pairs that are actively watched or configured for auto-trade."""
+        if getattr(self, "_liquid_universe", None) is not None:
+            from core.liquid_universe import monitored_pairs
+
+            return sorted(monitored_pairs(self._liquid_universe.current(), self._get_protected_market_pairs()))
         active_pairs = []
         seen = set()
         for source in (self.subscribers, self.auto_trade_pairs):
@@ -1922,35 +1985,11 @@ class AdvancedCryptoBot:
         except Exception as e:
             logger.warning(f"⚠️ Could not register Telegram bot commands: {e}")
         
-        self._create_background_task(collect_alert_history(self.shutdown_event))
+        self._create_background_task(self._run_liquid_rotation())
+        self._create_background_task(collect_alert_history(
+            self.shutdown_event, rank_provider=lambda: tuple(p.pair for p in self._liquid_universe.current())
+        ))
 
-        # Auto-refresh watchlist untuk semua admin users saat startup
-        # Ini memastikan watchlist selalu up-to-date dengan volume real-time Indodax
-        if self.is_trading:
-            for admin_id in Config.ADMIN_IDS:
-                try:
-                    result = await self._refresh_watchlist_from_top_volume(
-                        user_id=admin_id,
-                        limit=33,
-                        min_volume_idr=500_000_000,
-                    )
-                    if result.get("error"):
-                        logger.warning(
-                            "⚠️ Startup watchlist refresh failed for admin %d: %s",
-                            admin_id, result["error"],
-                        )
-                    else:
-                        logger.info(
-                            "✅ Startup watchlist auto-refreshed for admin %d: "
-                            "%d pairs active",
-                            admin_id, result["active_count"],
-                        )
-                except Exception as e:
-                    logger.warning(
-                        "⚠️ Startup watchlist refresh error for admin %d: %s",
-                        admin_id, e,
-                    )
-    
     def _init_websocket(self):
         """Initialize WebSocket connection to Indodax (DISABLED - Indodax public channels not working)"""
         # WebSocket DISABLED - using REST API polling only
@@ -6791,7 +6830,7 @@ market conditions are extremely dangerous.
             
             # Build eligible set: hanya pair dari top volume (threshold 500M)
             eligible_watchlist_pairs = set()
-            if existing_watchlist and getattr(self, 'indodax', None):
+            if existing_watchlist and getattr(self, 'indodax', None) and getattr(self, '_liquid_universe', None) is None:
                 try:
                     eligible_watchlist_pairs = {
                         item["pair"]
@@ -8237,14 +8276,17 @@ It uses its own analysis (RSI, MACD, Volume, MA, Bollinger).
 
     async def retrain_ml(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Manually retrain ML model (admin only) - Uses V2 model if available"""
+        message = getattr(update, 'effective_message', None) or getattr(update, 'message', None)
+        if message is None:
+            return
         logger.info("🔍 /retrain command received")
 
         if update.effective_user.id not in Config.ADMIN_IDS:
-            await update.message.reply_text("❌ Admin only!")
+            await message.reply_text("❌ Admin only!")
             return
 
         logger.info(f"🤖 Starting ML model retrain (using {self.ml_version})...")
-        msg = await update.message.reply_text(
+        msg = await message.reply_text(
             f"🤖 Retraining ML Model ({self.ml_version})...\n\n"
             f"📊 Collecting data from all pairs..."
         )
@@ -8323,7 +8365,7 @@ It uses its own analysis (RSI, MACD, Volume, MA, Bollinger).
             logger.error(f"Error retraining ML: {e}")
             import traceback
             logger.error(traceback.format_exc())
-            await update.message.reply_text(f"❌ Error: {str(e)}")
+            await message.reply_text(f"❌ Error: {str(e)}")
 
     def _run_ml_training_bg(self, all_data, msg):
         """Run ML training in background thread (non-blocking)
