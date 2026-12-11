@@ -10,7 +10,6 @@
 |---|---|---|
 | tokenrouter | `TOKENROUTER_API_KEY` | default reasoning/coding |
 | swiftrouter | `SWIFTROUTER_API_KEY` | fallback coding/reasoning |
-| gemini-pro | `GEMINI_API_KEY` | UX/review/large context |
 | freemodel | `FREEMODEL_API_KEY` | experimental fallback |
 
 ---

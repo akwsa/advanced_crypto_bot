@@ -35,7 +35,7 @@ def _label_timeframe(timeframe: str) -> str:
     return timeframe or "15m"
 
 
-def calculate_gemini_style_metrics(df, timeframe: str = "15m", ema_periods: Iterable[int] = (7, 25, 99)) -> dict:
+def calculate_local_technical_metrics(df, timeframe: str = "15m", ema_periods: Iterable[int] = (7, 25, 99)) -> dict:
     """Return deterministic technical metrics for the narrative analysis.
 
     The helper accepts short test frames by using min_periods=1 for EMA, but in
@@ -131,9 +131,9 @@ def calculate_gemini_style_metrics(df, timeframe: str = "15m", ema_periods: Iter
     }
 
 
-def build_gemini_style_technical_analysis(pair: str, df, timeframe: str = "15m", ema_periods: Iterable[int] = (7, 25, 99)) -> str:
-    """Build Indonesian Gemini-style narrative for exactly one requested pair."""
-    m = calculate_gemini_style_metrics(df, timeframe=timeframe, ema_periods=ema_periods)
+def build_local_technical_analysis(pair: str, df, timeframe: str = "15m", ema_periods: Iterable[int] = (7, 25, 99)) -> str:
+    """Build Indonesian local technical narrative for exactly one requested pair."""
+    m = calculate_local_technical_metrics(df, timeframe=timeframe, ema_periods=ema_periods)
     pair_label = _display_pair(pair)
     ema = m["ema_values"]
     sp, mp, lp = m["short_period"], m["mid_period"], m["long_period"]

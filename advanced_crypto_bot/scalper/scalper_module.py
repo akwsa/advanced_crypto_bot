@@ -26,7 +26,7 @@ import numpy as np
 from cache.price_cache import price_cache
 from cache.redis_state_manager import state_manager
 from core.utils import Utils
-from bot_parts.scalper_ai_analysis import build_gemini_style_technical_analysis
+from bot_parts.scalper_ai_analysis import build_local_technical_analysis
 
 logger = logging.getLogger('scalper_module')
 
@@ -4587,8 +4587,8 @@ class ScalperModule:
                 )
                 return
             
-            # Tampilkan narasi teknikal gaya Gemini untuk pair yang diminta saja
-            message = build_gemini_style_technical_analysis(pair, df, timeframe=timeframe, ema_periods=(7, 25, 99))
+            # Tampilkan narasi teknikal lokal untuk pair yang diminta saja
+            message = build_local_technical_analysis(pair, df, timeframe=timeframe, ema_periods=(7, 25, 99))
             await msg.edit_text(message, parse_mode='Markdown')
             
         except Exception as e:

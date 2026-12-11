@@ -1,8 +1,8 @@
 import pandas as pd
 
 from bot_parts.scalper_ai_analysis import (
-    build_gemini_style_technical_analysis,
-    calculate_gemini_style_metrics,
+    build_local_technical_analysis,
+    calculate_local_technical_metrics,
 )
 
 
@@ -19,9 +19,9 @@ def _sample_pullback_df():
     )
 
 
-def test_gemini_style_metrics_detect_breakdown_below_short_emas():
+def test_local_technical_metrics_detect_breakdown_below_short_emas():
     df = _sample_pullback_df()
-    metrics = calculate_gemini_style_metrics(
+    metrics = calculate_local_technical_metrics(
         df,
         timeframe="15m",
         ema_periods=(3, 5, 7),
@@ -36,9 +36,9 @@ def test_gemini_style_metrics_detect_breakdown_below_short_emas():
     assert metrics["resistance_1"] > metrics["current_price"]
 
 
-def test_gemini_style_analysis_is_pair_specific_indonesian_narrative():
+def test_local_technical_analysis_is_pair_specific_indonesian_narrative():
     df = _sample_pullback_df()
-    message = build_gemini_style_technical_analysis(
+    message = build_local_technical_analysis(
         "trollsolidr",
         df,
         timeframe="15m",

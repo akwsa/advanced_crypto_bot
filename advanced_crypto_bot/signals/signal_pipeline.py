@@ -992,30 +992,6 @@ async def generate_signal_for_pair(bot, pair):
     else:
         signal["display_recommendation"] = display_recommendation
 
-    # AI decision layer (Gemini) — hanya untuk STRONG_BUY/STRONG_SELL yang masih lolos
-    # sampai titik ini. Fail-open: error apapun di layer ini tidak menghentikan sinyal.
-    if signal.get("recommendation") in {"STRONG_BUY", "STRONG_SELL"}:
-        try:
-            from signals.ai_decision_layer import (
-                audit_log_decision,
-                evaluate_strong_signal_with_gemini,
-            )
-
-            gemini_decision = evaluate_strong_signal_with_gemini(signal, pair)
-            audit_log_decision(pair, signal, gemini_decision)
-            signal["ai_decision"] = gemini_decision.to_dict()
-
-            if not gemini_decision.approved:
-                reject_reason = f"Gemini AI reject: {gemini_decision.reasoning}"
-                logger.warning(f"🤖 [AI_REJECT] {pair}: {signal['recommendation']} → HOLD | {reject_reason}")
-                _apply_final_rejection(signal, "AI_DECISION_LAYER", reject_reason)
-                signal["display_recommendation"] = "HOLD"
-            elif gemini_decision.confidence_adjustment:
-                adjusted = max(0.0, min(1.0, signal.get("ml_confidence", 0.0) + gemini_decision.confidence_adjustment))
-                signal["ml_confidence"] = adjusted
-        except Exception as e:
-            logger.warning(f"⚠️ [AI_DECISION_LAYER_SKIP] {pair}: gagal jalankan AI layer ({e}), lanjut tanpa AI validation")
-
     bot.previous_signals[pair] = {
         "recommendation": signal["recommendation"],
         "display_recommendation": signal.get("display_recommendation", signal["recommendation"]),

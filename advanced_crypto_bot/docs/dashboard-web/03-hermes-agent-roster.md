@@ -33,7 +33,6 @@ Env key names yang mungkin dipakai oleh Hermes tergantung config lokal:
 
 - `TOKENROUTER_API_KEY`
 - `SWIFTROUTER_API_KEY`
-- `GEMINI_API_KEY`
 - `FREEMODEL_API_KEY`
 
 Rules:

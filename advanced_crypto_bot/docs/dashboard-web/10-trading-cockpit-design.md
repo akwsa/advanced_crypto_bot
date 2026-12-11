@@ -89,19 +89,18 @@ Key/provider yang tersedia secara redacted:
 |---|---|---|
 | `TOKENROUTER_API_KEY` | tersedia | Provider utama Hermes saat audit. Cocok untuk orchestrator dan coding agent. |
 | `SWIFTROUTER_API_KEY` | tersedia | Fallback provider. Cocok untuk review/backup agent. |
-| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | tersedia | Cocok untuk reasoning, review UX/architecture, vision jika diperlukan. |
 | `FREEMODEL_API_KEY` | tersedia | Alternatif/fallback. |
 | `OPENROUTER_API_KEY` | tersedia | Bisa dipakai jika provider dikonfigurasi. |
 | `GLM_API_KEY` | tersedia | Alternatif jika routing mendukung. |
 | `OPENCODE_API_KEY` / `OPENCODE_GO_API_KEY` | tersedia | Bisa dipakai untuk coding agent jika toolchain dipilih. |
 
-Konfigurasi Hermes saat audit:
+Contoh konfigurasi Hermes untuk pekerjaan dashboard (bukan dependensi bot):
 
 ```text
 model.default = openai/gpt-5.5
 model.provider = tokenrouter
-fallback_providers = swiftrouter, gemini
-custom providers = freemodel, tokenrouter, swiftrouter, gemini-pro
+fallback_providers = swiftrouter
+custom providers = freemodel, tokenrouter, swiftrouter
 ```
 
 Implikasi:
