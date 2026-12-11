@@ -16,10 +16,11 @@ class _FakeDb:
         self.closed = []
 
     def get_trade(self, trade_id):
-        return {"amount": 100}
+        return {"amount": 100, "notes": "[DRY RUN] test fill"}
 
     def close_trade(self, **kwargs):
         self.closed.append(kwargs)
+        return True
 
 
 class TestDryRunSafety(unittest.IsolatedAsyncioTestCase):

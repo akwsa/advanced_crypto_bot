@@ -1052,6 +1052,8 @@ async def _check_trading_opportunity_locked(bot, pair, pair_key, signal):
                 dd_pct = 0.0
                 try:
                     dd_allowed, dd_reason = bot._check_max_drawdown(user_id)
+                    if not dd_allowed:
+                        return
                     # Extract drawdown % from reason if available
                     if 'drawdown' in dd_reason.lower():
                         import re
@@ -1925,8 +1927,10 @@ def detect_market_regime(bot, pair):
 
 async def execute_auto_sell(bot, pair, signal, current_price, user_id, is_dry_run):
     try:
+        from autotrade.paper_equity import allocated_entry_fee, is_paper_trade
         open_trades = bot.db.get_open_trades(user_id)
-        pair_trades = [t for t in open_trades if t["pair"] == pair]
+        pair_trades = [t for t in open_trades if t["pair"] == pair
+                       and is_paper_trade(dict(t)) == bool(is_dry_run)]
         if not pair_trades:
             logger.debug(f"⏸️ No open position for {pair}, skipping SELL")
             return
@@ -1956,7 +1960,8 @@ async def execute_auto_sell(bot, pair, signal, current_price, user_id, is_dry_ru
             if is_dry_run and sell_price is not None:
                 sell_price = float(sell_price) * (1 - effective_slippage)
 
-            entry_fee = float(trade_dict.get("fee") or 0)
+            entry_fee = (allocated_entry_fee(trade_dict, amount) if is_dry_run
+                         else float(trade_dict.get("fee") or 0))
             if entry_fee <= 0 and entry_price and amount:
                 entry_fee = float(entry_price) * float(amount) * fee_rate
             exit_fee = float(sell_price) * float(amount) * fee_rate if sell_price and amount else 0.0
@@ -1967,7 +1972,7 @@ async def execute_auto_sell(bot, pair, signal, current_price, user_id, is_dry_ru
 
             if is_dry_run:
                 simulated_order_id = f"DRY-SELL-{random.randint(100000, 999999)}"
-                bot.db.close_trade(
+                closed = bot.db.close_trade(
                     trade_id=trade_id,
                     sell_price=sell_price,
                     sell_amount=amount,
@@ -1976,6 +1981,9 @@ async def execute_auto_sell(bot, pair, signal, current_price, user_id, is_dry_ru
                     pnl=pnl,
                     pnl_pct=pnl_pct,
                 )
+                if not closed:
+                    logger.warning("Paper SELL could not be recorded; position monitoring retained")
+                    continue
                 bot.price_monitor.remove_price_level(user_id, trade_id)
                 text = f"""
 🧪 **DRY RUN: SIMULATED SELL** 🧪

@@ -287,6 +287,15 @@ class Database:
                 )
             ''')
             
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS paper_drawdown_ledger (
+                    user_id INTEGER PRIMARY KEY,
+                    base_equity REAL NOT NULL,
+                    realized_pnl REAL NOT NULL DEFAULT 0,
+                    equity_peak REAL
+                )
+            ''')
+
             # Pair Performance Tracker
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS pair_performance (
@@ -451,8 +460,12 @@ class Database:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute('''
-                INSERT OR REPLACE INTO users (user_id, username, first_name, balance, last_active)
+                INSERT INTO users (user_id, username, first_name, balance, last_active)
                 VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = excluded.username,
+                    first_name = excluded.first_name,
+                    last_active = excluded.last_active
             ''', (user_id, username, first_name, Config.INITIAL_BALANCE, datetime.now()))
     
     def update_balance(self, user_id, balance):
@@ -467,6 +480,12 @@ class Database:
             result = cursor.fetchone()
             return result['balance'] if result else Config.INITIAL_BALANCE
     
+    def get_recorded_balance(self, user_id):
+        """Return only a recorded balance. Finance checks must not use seed fallbacks."""
+        with self.get_connection() as conn:
+            row = conn.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            return row["balance"] if row else None
+
     # Price history
     def save_price(self, pair, ohlcv):
         with self.get_connection() as conn:
@@ -754,11 +773,15 @@ class Database:
 
     def close_trade(self, trade_id, close_price=None, pnl=None, pnl_pct=None, sell_price=None, sell_amount=None, order_id=None, reason=None):
         with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
             cursor.execute('SELECT * FROM trades WHERE id = ?', (trade_id,))
             trade = cursor.fetchone()
             if not trade:
                 logger.warning(f"Trade not found for close_trade: {trade_id}")
+                return False
+
+            if trade["status"] != "OPEN":
                 return False
 
             raw_close_price = close_price if close_price is not None else sell_price
@@ -779,6 +802,13 @@ class Database:
                 logger.warning(f"Sell amount exceeds open amount for trade {trade_id}; clamping {effective_amount} -> {current_amount}")
                 effective_amount = current_amount
 
+            from autotrade.paper_equity import is_paper_trade, allocated_entry_fee, finite_number
+            paper = is_paper_trade(dict(trade))
+            if paper:
+                finite_number(current_amount, positive=True)
+                finite_number(effective_amount, positive=True)
+                finite_number(effective_close_price, positive=True)
+                finite_number(entry_price, positive=True)
             if pnl is None:
                 if effective_close_price is None or entry_price is None:
                     logger.warning(
@@ -787,6 +817,11 @@ class Database:
                     )
                     return False
                 pnl = (effective_close_price - entry_price) * effective_amount
+                if paper:
+                    pnl -= allocated_entry_fee(dict(trade), effective_amount)
+                    pnl -= effective_close_price * effective_amount * float(Config.TRADING_FEE_RATE)
+            if paper:
+                pnl = finite_number(pnl)
             invested = (entry_price or 0) * effective_amount
             exit_pnl_pct = ((pnl / invested) * 100) if invested > 0 and pnl is not None else 0
 
@@ -833,6 +868,13 @@ class Database:
                 logger.info(
                     f"✅ Partial close trade {trade_id}: sold {effective_amount:.8f}, remaining {remaining_amount:.8f}, realized={total_realized:,.0f}"
                 )
+
+            # Keep net realized P&L beyond the trade-history retention window.
+            if paper and trade["user_id"] is not None:
+                cursor.execute("""
+                    UPDATE paper_drawdown_ledger SET realized_pnl = realized_pnl + ?
+                    WHERE user_id = ?
+                """, (float(pnl), trade["user_id"]))
 
             if trade['user_id'] is not None:
                 self._upsert_performance_for_date(conn, trade['user_id'], closed_at.date())
@@ -1545,6 +1587,89 @@ class Database:
                     equity_peak = excluded.equity_peak,
                     last_updated = CURRENT_TIMESTAMP
             ''', (user_id, peak))
+
+    def start_clean_paper_ledger(self, user_id):
+        """Only bootstrap a clean account. A legacy peak or history is never rewritten."""
+        with self.get_connection() as conn:
+            conn.execute("""
+                INSERT INTO paper_drawdown_ledger (user_id, base_equity)
+                SELECT u.user_id, u.balance FROM users AS u
+                WHERE u.user_id = ? AND u.balance > 0
+                  AND NOT EXISTS (SELECT 1 FROM drawdown_state WHERE user_id = u.user_id)
+                  AND NOT EXISTS (SELECT 1 FROM trades WHERE user_id = u.user_id)
+                  AND NOT EXISTS (SELECT 1 FROM pending_orders WHERE user_id = u.user_id)
+                ON CONFLICT(user_id) DO NOTHING
+            """, (user_id,))
+
+    def get_paper_drawdown_snapshot(self, user_id):
+        from autotrade.paper_equity import is_paper_trade
+
+        # One read transaction keeps realized P&L and open amounts on the same snapshot.
+        with self.get_connection() as conn:
+            conn.execute("BEGIN")
+            state = conn.execute(
+                "SELECT base_equity, realized_pnl, equity_peak FROM paper_drawdown_ledger WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if state is None:
+                return None
+            rows = conn.execute(
+                "SELECT * FROM trades WHERE user_id = ? AND status = 'OPEN'", (user_id,)
+            ).fetchall()
+            return dict(state), [dict(row) for row in rows if is_paper_trade(dict(row))]
+
+    def set_paper_drawdown_peak(self, user_id, equity):
+        with self.get_connection() as conn:
+            conn.execute("""
+                UPDATE paper_drawdown_ledger SET equity_peak = ?
+                WHERE user_id = ? AND (equity_peak IS NULL OR equity_peak < ?)
+            """, (equity, user_id, equity))
+
+    def get_trading_hold(self):
+        with self.get_connection() as conn:
+            rows = conn.execute("""
+                SELECT key, value FROM app_settings
+                WHERE key IN ('autotrade_operator_pause', 'autotrade_drawdown_owner')
+            """).fetchall()
+            data = {row["key"]: row["value"] for row in rows}
+            owner = data.get("autotrade_drawdown_owner")
+            return data.get("autotrade_operator_pause") == "1", int(owner.split(":")[-1]) if owner else None
+
+    def set_operator_trading_pause(self, paused):
+        with self.get_connection() as conn:
+            conn.execute("""
+                INSERT INTO app_settings (key, value) VALUES ('autotrade_operator_pause', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """, ("1" if paused else "0",))
+
+    def hold_drawdown_for_user(self, user_id, is_paper):
+        with self.get_connection() as conn:
+            mode = "paper" if is_paper else "real"
+            conn.execute("""
+                INSERT INTO app_settings (key, value) VALUES ('autotrade_drawdown_owner', ?)
+                ON CONFLICT(key) DO NOTHING
+            """, (f"{mode}:{user_id}",))
+
+    def confirm_paper_drawdown_reset(self, user_id, equity):
+        """Reset only the matching paper hold; atomically keep operator pause ON."""
+        with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            owner = conn.execute(
+                "SELECT value FROM app_settings WHERE key = 'autotrade_drawdown_owner'"
+            ).fetchone()
+            if owner is None or owner["value"] != f"paper:{user_id}":
+                return False
+            changed = conn.execute(
+                "UPDATE paper_drawdown_ledger SET equity_peak = ? WHERE user_id = ?", (equity, user_id)
+            ).rowcount
+            if changed != 1:
+                return False
+            conn.execute("DELETE FROM app_settings WHERE key = 'autotrade_drawdown_owner'")
+            conn.execute("""
+                INSERT INTO app_settings (key, value) VALUES ('autotrade_operator_pause', '1')
+                ON CONFLICT(key) DO UPDATE SET value = '1'
+            """)
+            return True
 
     # =====================================================================
     # DATABASE HEALTH & OPTIMIZATION

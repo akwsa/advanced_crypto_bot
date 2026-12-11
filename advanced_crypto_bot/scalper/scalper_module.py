@@ -4100,32 +4100,25 @@ class ScalperModule:
             await update.effective_message.reply_text("❌ Akses Ditolak")
             return
         
-        # SAFETY CHECK: Warn user about actual positions at Indodax
         count = len(self.active_positions)
-        
-        # Check if there are actual open orders at Indodax (only in real trading)
         indodax_orders = []
-        if self.is_real_trading and self.indodax:
+        if self.is_real_trading:
+            if not self.indodax:
+                await update.effective_message.reply_text("Reset ditolak: status order Indodax belum bisa diverifikasi.")
+                return
             try:
-                indodax_orders = self.indodax.get_open_orders()
-                if indodax_orders:
-                    warning_msg = (
-                        f"⚠️ **PERINGATAN: ADA POSISI DI INDODAX!**\n\n"
-                        f"Ditemukan **{len(indodax_orders)} open order** di akun Indodax Anda.\n\n"
-                        f"Jika Anda reset:\n"
-                        f"• ✅ Bot akan lupa semua posisi lokal\n"
-                        f"• ❌ Order di Indodax TETAP ADA\n"
-                        f"• ⚠️ Bot tidak akan monitor TP/SL lagi\n\n"
-                        f"**Rekomendasi:**\n"
-                        f"• Gunakan `/s_sync` dulu untuk sync posisi\n"
-                        f"• Atau cancel manual order di Indodax\n\n"
-                        f"Ketik `/s_reset confirm` untuk lanjutkan reset."
-                    )
-                    await update.effective_message.reply_text(warning_msg, parse_mode='Markdown')
-                    return
+                indodax_orders = self.indodax.get_open_orders(strict=True)
             except Exception as e:
-                logger.error(f"Error checking Indodax orders: {e}")
-        
+                logger.warning("Scalper reset held: %s", type(e).__name__)
+                await update.effective_message.reply_text("Reset ditolak: status order Indodax belum bisa diverifikasi.")
+                return
+            if indodax_orders or count:
+                await update.effective_message.reply_text(
+                    "Reset ditolak: masih ada order Indodax atau posisi yang dipantau. "
+                    "Cocokkan atau tutup posisi sebelum reset."
+                )
+                return
+
         # Check if confirm is required
         if count > 0 and not (context.args and context.args[0].lower() == 'confirm'):
             confirm_msg = (
@@ -4617,13 +4610,12 @@ class ScalperModule:
         
         try:
             # 1. Get open orders dari Indodax
-            open_orders = self.indodax.get_open_orders()
+            open_orders = self.indodax.get_open_orders(strict=True)
             
             if not open_orders:
                 await msg.edit_text(
                     "✅ **TIDAK ADA OPEN ORDER**\n\n"
-                    "Tidak ada posisi terbuka di Indodax.\n"
-                    "Bot scalper siap digunakan!"
+                    "Tidak ada order aktif. Ini tidak memverifikasi apakah saldo koin atau posisi hasil fill masih ada."
                 )
                 return
             

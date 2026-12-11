@@ -391,7 +391,7 @@ class IndodaxAPI:
             logger.error(f"Error getting balance: {e}")
             return None
 
-    def get_open_orders(self, pair=None):
+    def get_open_orders(self, pair=None, *, strict=False):
         """Get open orders"""
         try:
             url = f"{self.base_url}/tapi"
@@ -421,8 +421,16 @@ class IndodaxAPI:
             response = self.session.post(url, headers=headers, data=post_data, timeout=10)
             data = response.json()
 
+            if strict:
+                response.raise_for_status()
+                orders = data.get('return', {}).get('orders')
+                if data.get('success') != 1 or not isinstance(orders, (dict, list)):
+                    raise ValueError("invalid open-order response")
+                return orders
             return data.get('return', {}).get('orders', [])
         except Exception as e:
+            if strict:
+                raise RuntimeError("Open orders could not be verified") from None
             logger.error(f"Error getting open orders: {e}")
         return []
 

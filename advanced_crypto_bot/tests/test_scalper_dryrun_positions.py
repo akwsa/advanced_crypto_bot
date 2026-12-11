@@ -51,7 +51,7 @@ class _FakeIndodax:
             "balance_hold": {asset: str(amount) for asset, amount in self.balance_hold.items()},
         }
 
-    def get_open_orders(self):
+    def get_open_orders(self, *, strict=False):
         return self.open_orders
 
     def get_trade_history(self, pair=None, limit=100):
@@ -962,6 +962,7 @@ class TestScalperDryRunPositions(unittest.IsolatedAsyncioTestCase):
 
     async def test_reset_confirm_clears_positions_alerts_and_saved_state(self):
         scalper = self._scalper()
+        scalper.is_real_trading = False
         scalper.active_positions["pippinidr"] = {
             "entry": 710,
             "time": 0,

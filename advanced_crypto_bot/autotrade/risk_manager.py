@@ -76,7 +76,7 @@ class RiskManager:
         if performance:
             total_pnl = sum(p['total_profit_loss'] for p in performance)
             balance = self.db.get_balance(user_id)
-            loss_pct = abs(total_pnl) / balance * 100 if balance > 0 else 0
+            loss_pct = max(0.0, -total_pnl) / balance * 100 if balance > 0 else 0
             
             if loss_pct >= Config.MAX_DAILY_LOSS_PCT:
                 return False, f"Daily loss limit reached: {loss_pct:.2f}%"

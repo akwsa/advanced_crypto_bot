@@ -35,6 +35,8 @@ class TestAutotradeStatusAndWatchlist(unittest.IsolatedAsyncioTestCase):
         bot.last_ml_update = {}
         bot.db = SimpleNamespace(
             set_auto_trade_mode=Mock(),
+            get_trading_hold=Mock(return_value=(False, None)),
+            set_operator_trading_pause=Mock(),
             get_trade_history=Mock(return_value=[]),
             get_open_trades=Mock(return_value=[]),
             get_watchlist=Mock(return_value=["btcidr", "ETH/IDR"]),

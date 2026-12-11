@@ -1988,15 +1988,14 @@ class AdvancedCryptoBot:
         the same state changes as `/autotrade dryrun`: trading enabled and
         persistent auto-trade mode set to DRY RUN.
         """
-        self.is_trading = True
         self._save_auto_trade_mode(True)
-        # Ensure signal notifications are ON so DRY RUN signals appear in Telegram
-        self.signal_notifications_enabled = True
         try:
-            self.db.set_signal_notifications_enabled(True)
+            paused, owner = self.db.get_trading_hold()
+            self.is_trading = not paused and owner is None
         except Exception:
-            pass
-        logger.info("🟡 Startup command applied automatically: /autotrade dryrun (notifications ON)")
+            self.is_trading = False
+            logger.warning("AutoTrade startup held: stored risk state unavailable")
+        logger.info("AutoTrade startup: DryRun mode; enabled=%s", self.is_trading)
 
     def _cleanup_broken_dryrun_trades(self):
         """Close DRY RUN trades with amount=0 (legacy bug before 2026-06-07 fix)."""
@@ -3000,6 +2999,8 @@ class AdvancedCryptoBot:
         - Event-loop mismatch fallback (RuntimeError 'different event loop' → retry on main loop if available)
         - Bare-text last-resort (strips ALL kwargs, no parse_mode)
         """
+        if kwargs.get("parse_mode") == "HTML":
+            text = sanitize_telegram_html(text)
         edit_error = None
         reply_error = None
 
@@ -5021,6 +5022,12 @@ Use `/autotrade real` for actual trading (requires API keys)
     async def sync_trades(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Sync trade history from Indodax API to database"""
         user_id = update.effective_user.id
+        if user_id not in Config.ADMIN_IDS:
+            await self._send_message(update, context, "Sinkronisasi hanya untuk admin.")
+            return
+        if Config.AUTO_TRADE_DRY_RUN:
+            await self._send_message(update, context, "Sinkronisasi akun Indodax diblokir dalam DryRun agar jurnal simulasi tidak bercampur.")
+            return
         
         await self._send_message(update, context,
             "🔄 **Syncing trades from Indodax...**\n\n⏳ This may take a while...")
@@ -6061,6 +6068,11 @@ Reply `STOP` to cancel monitoring
             # DRY RUN MODE: Simulate trade without calling real API
             # =====================================================================
             if Config.AUTO_TRADE_DRY_RUN:
+                if str(order_type).upper() != "BUY":
+                    return "❌ Manual DryRun SELL dinonaktifkan: tidak boleh membuat posisi SELL baru."
+                allowed, reason = self._check_max_drawdown(user_id)
+                if not allowed:
+                    return f"❌ Simulasi ditahan: {reason}"
                 coin_name = api_pair.split('_')[0].upper()
                 fee = total * Config.TRADING_FEE_RATE  # 0.3%
 
@@ -6077,9 +6089,7 @@ Reply `STOP` to cancel monitoring
                     ml_confidence=0
                 )
 
-                # FIX: Also register in scalper's active_positions so it shows in /s_posisi
-                if hasattr(self, 'scalper') and self.scalper:
-                    self.scalper.add_manual_position(pair, price, amount, total, trade_id)
+                # Paper trades must never be inserted into the real-only Scalper.
 
                 success_text = (
                     f"✅ **DRY RUN ORDER EXECUTED!**\n\n"
@@ -6092,7 +6102,7 @@ Reply `STOP` to cancel monitoring
                     f"• Fee (0.3%): `{Utils.format_currency(fee)}` IDR\n\n"
                     f"📈 *Trade ID:* `{trade_id}`\n\n"
                     f"⚠️ **Note:** Ini DRY RUN — tidak ada real trade di Indodax!\n"
-                    f"💡 Posisi sekarang muncul di `/s_posisi`"
+                    f"💡 Posisi simulasi tercatat di /trades"
                 )
                 return success_text
 
@@ -6267,7 +6277,7 @@ Reply `STOP` to cancel monitoring
             await self._send_message(update, context,
                 "❌ **Format:** `/cancel <ORDER_ID>` or `/cancel <PAIR>`\n\n"
                 "💡 **Examples:**\n"
-                "`/cancel 12345678` - Cancel by order ID\n"
+                "Untuk satu order, gunakan halaman Open Order Indodax.\n"
                 "`/cancel PIPPIN/IDR` - Cancel all orders for pair\n\n"
                 "📊 **Get Order ID from:**\n"
                 "• /trades - View recent trades\n"
@@ -6282,56 +6292,10 @@ Reply `STOP` to cancel monitoring
             
             # Check if argument is order ID (numeric) or pair
             if arg.isdigit():
-                # Cancel by order ID
-                order_id = int(arg)
-                
-                # Find order in database
-                open_trades = self.db.get_open_trades(user_id)
-                trade_to_cancel = None
-                
-                for trade in open_trades:
-                    # Check if order_id matches (you may need to store order_id in DB)
-                    if trade['id'] == order_id:
-                        trade_to_cancel = trade
-                        break
-                
-                if not trade_to_cancel:
-                    await self._send_message(update, context,
-                        f"❌ **Order Not Found**\n\n"
-                        f"Order ID `{order_id}` not found in open trades.\n\n"
-                        f"Use `/trades` to see open orders.")
-                    return
-                
-                # Cancel on Indodax
-                pair = trade_to_cancel['pair']
-                # pair_symbol = Config.get_pair_symbol(pair)  # Not needed for cancel API
-
-                # Indodax cancel requires order_id and pair
-                result = indodax.cancel_order(pair, str(order_id))
-                
-                if result and result.get('success', False) or 'order_id' in str(result):
-                    # Update database
-                    self.db.close_trade(
-                        trade_id=order_id,
-                        close_price=trade_to_cancel['price'],
-                        pnl=0,
-                        pnl_pct=0
-                    )
-                    
-                    await self._send_message(update, context,
-                        f"✅ **Order Cancelled Successfully!**\n\n"
-                        f"📊 **Order Details:**\n"
-                        f"• Order ID: `{order_id}`\n"
-                        f"• Pair: `{pair}`\n"
-                        f"• Type: `{trade_to_cancel['type']}`\n"
-                        f"• Price: `{trade_to_cancel['price']:,.0f}` IDR\n"
-                        f"• Amount: `{trade_to_cancel['amount']}`\n\n"
-                        f"💰 Funds returned to your balance.")
-                else:
-                    await self._send_message(update, context,
-                        f"❌ **Cancel Failed**\n\n"
-                        f"Indodax response: {result}")
-                
+                await self._send_message(update, context,
+                    "ID trade lokal berbeda dari ID order Indodax. "
+                    "Untuk membatalkan satu order, gunakan halaman Open Order Indodax.")
+                return
             else:
                 # Cancel by pair - cancel all open orders for pair
                 pair = arg.upper()
@@ -6461,8 +6425,16 @@ Reply `STOP` to cancel monitoring
             await update.message.reply_text("❌ Admin only!")
             return
 
-        self.is_trading = True
+        _, owner = self.db.get_trading_hold()
+        if owner is not None:
+            await update.message.reply_text("Circuit breaker masih aktif. Tinjau sebelum melanjutkan DryRun.")
+            return
         self._save_auto_trade_mode(True)
+        if not Config.AUTO_TRADE_DRY_RUN:
+            await update.message.reply_text("DryRun tidak bisa diverifikasi. AutoTrade tidak diaktifkan.")
+            return
+        self.db.set_operator_trading_pause(False)
+        self.is_trading = True
         logger.info("🟢 Auto-trading ENABLED by admin in locked DRY RUN mode")
 
         await update.message.reply_text(
@@ -6485,6 +6457,7 @@ Reply `STOP` to cancel monitoring
             return
 
         self.is_trading = False
+        self.db.set_operator_trading_pause(True)
         logger.info("🔴 Auto-trading DISABLED by admin")
 
         await update.message.reply_text(
@@ -6513,13 +6486,23 @@ Reply `STOP` to cancel monitoring
 
         # Step 1: Halt all trading immediately
         self.is_trading = False
+        self.db.set_operator_trading_pause(True)
         logger.critical("🛑 Step 1: Trading HALTED")
+
+        if not Config.AUTO_TRADE_DRY_RUN:
+            await update.message.reply_text(
+                "AutoTrade dihentikan. Tidak ada order nyata yang dikirim atau "
+                "dibatalkan. Kelola posisi dan order aktif langsung di Indodax."
+            )
+            return
 
         # Step 2: Get all open positions
         open_trades = self.db.get_open_trades(user_id)
         flatten_count = 0
         errors = []
 
+        from autotrade.paper_equity import is_paper_trade
+        open_trades = [t for t in open_trades if is_paper_trade(dict(t)) == Config.AUTO_TRADE_DRY_RUN]
         if open_trades:
             logger.critical(f"📊 Step 2: Flattening {len(open_trades)} open positions...")
 
@@ -6535,27 +6518,12 @@ Reply `STOP` to cancel monitoring
                     if ticker:
                         current_price = ticker['last']
 
-                        # Execute market sell (DRY RUN or REAL)
-                        if Config.AUTO_TRADE_DRY_RUN:
-                            # Simulated flatten
-                            pnl_pct = ((current_price - entry_price) / entry_price) * 100
-                            self.db.close_trade(trade_id, current_price, amount)
-                            logger.critical(f"  [DRY RUN] Flattened {pair}: {amount} @ {current_price:,.0f} | PnL: {pnl_pct:+.2f}%")
+                        if self.db.close_trade(trade_id, close_price=current_price, sell_amount=amount,
+                                               reason="Paper emergency close"):
+                            self.price_monitor.remove_price_level(user_id, trade_id)
                             flatten_count += 1
                         else:
-                            # REAL flatten via Indodax API
-                            if Config.IS_API_KEY_CONFIGURED:
-                                result = self.indodax.create_order(pair, 'sell', current_price, amount)
-                                if result and result.get('success') == 1:
-                                    order_id = result.get('return', {}).get('order_id', 'N/A')
-                                    pnl_pct = ((current_price - entry_price) / entry_price) * 100
-                                    self.db.close_trade(trade_id, current_price, amount, order_id=order_id, reason="EMERGENCY FLATTEN")
-                                    logger.critical(f"  [REAL] Flattened {pair}: {amount} @ {current_price:,.0f} | PnL: {pnl_pct:+.2f}% | Order: {order_id}")
-                                    flatten_count += 1
-                                else:
-                                    errors.append(f"Failed to sell {pair}: {result}")
-                            else:
-                                errors.append(f"API keys not configured — cannot execute real flatten for {pair}")
+                            errors.append(f"Paper position {pair} could not be closed")
                     else:
                         errors.append(f"Could not get price for {pair}")
 
@@ -6566,11 +6534,7 @@ Reply `STOP` to cancel monitoring
         else:
             logger.info("✅ No open positions to flatten")
 
-        # Step 3: Clear price monitoring
-        try:
-            self.price_monitor.clear_all_levels(user_id)
-        except Exception:
-            pass
+        # Retain monitoring for any position that was not successfully closed.
 
         # Step 4: Clear signal queues
         try:
@@ -6588,7 +6552,7 @@ Reply `STOP` to cancel monitoring
 
 📊 **Actions Taken:**
 • Trading: **HALTED** 🔴
-• Positions Flattened: **{flatten_count}**
+• Posisi simulasi ditutup: **{flatten_count}**
 • Open Positions: **{len(open_trades)}**
 • Signal Queue: **CLEARED**
 
@@ -6749,6 +6713,7 @@ market conditions are extremely dangerous.
 
         if mode in ['off', 'disable', 'stop']:
             self.is_trading = False
+            self.db.set_operator_trading_pause(True)
             logger.info("🔴 Auto-trading DISABLED via /autotrade off")
             text = (
                 "⏸️ **AUTO-TRADING DISABLED**\n\n"
@@ -6782,8 +6747,16 @@ market conditions are extremely dangerous.
             is_dry_run = False
 
         # Aktifkan auto-trading
-        self.is_trading = True
+        _, owner = self.db.get_trading_hold()
+        if owner is not None:
+            await self._send_message(update, context, "Circuit breaker masih aktif. AutoTrade tidak diaktifkan.")
+            return
         self._save_auto_trade_mode(is_dry_run)
+        if bool(Config.AUTO_TRADE_DRY_RUN) != is_dry_run:
+            await self._send_message(update, context, "Mode yang diminta belum terverifikasi. AutoTrade tidak diaktifkan.")
+            return
+        self.db.set_operator_trading_pause(False)
+        self.is_trading = True
         logger.info("🟡 Auto-trading ENABLED in %s mode via /autotrade", 'DRY RUN' if is_dry_run else 'REAL')
 
         # Auto-enable signal notifications so DRY RUN signals appear in Telegram
@@ -6849,7 +6822,7 @@ market conditions are extremely dangerous.
                     self.auto_trade_pairs[user_id] = current
 
         # Hitung ringkasan sederhana
-        user_id_for_stats = list(self.subscribers.keys())[0] if self.subscribers else user_id
+        user_id_for_stats = user_id
         closed_count = len(self.db.get_trade_history(user_id_for_stats, limit=10000))
         open_count = len(self.db.get_open_trades(user_id_for_stats))
         all_count = closed_count + open_count
@@ -8457,91 +8430,118 @@ It uses its own analysis (RSI, MACD, Volume, MA, Bollinger).
     # MAX DRAWDOWN CIRCUIT BREAKER
     # =====================================================================
 
-    def _calculate_equity(self, user_id):
-        """Calculate total equity = cash balance + current value of open positions."""
-        try:
-            balance = self.db.get_balance(user_id)
-            open_trades = self.db.get_open_trades(user_id)
-            open_value = 0.0
-            for trade in open_trades:
-                pair = trade['pair']
-                amount = float(trade['amount'])
-                # Get current price from cache or API
-                current_price = self.price_data.get(pair, {}).get('last')
-                if not current_price:
-                    try:
-                        ticker = self.indodax.get_ticker(pair)
-                        current_price = ticker['last'] if ticker else float(trade['price'])
-                    except Exception:
-                        current_price = float(trade['price'])
-                open_value += current_price * amount
-            return balance + open_value
-        except Exception as e:
-            logger.error(f"❌ Error calculating equity: {e}")
-            return self.db.get_balance(user_id)
+    def _equity_mark(self, pair):
+        from autotrade.paper_equity import finite_number
+        cached = self.price_data.get(pair) or {}
+        ts = cached.get("timestamp")
+        if isinstance(ts, datetime):
+            age = (datetime.now(ts.tzinfo) - ts).total_seconds()
+        elif isinstance(ts, (int, float)):
+            age = time.time() - ts
+        else:
+            age = float("inf")
+        if 0 <= age <= 90:
+            try:
+                return finite_number(cached.get("last"), positive=True)
+            except (TypeError, ValueError):
+                pass
+        ticker = self.indodax.get_ticker(pair)
+        return finite_number(ticker.get("last") if ticker else None, positive=True)
+
+    def _equity_and_peak(self, user_id):
+        from autotrade.paper_equity import (
+            PaperLedgerNeedsReview, calculate_paper_equity, finite_number, is_paper_trade,
+        )
+        if Config.AUTO_TRADE_DRY_RUN:
+            snapshot = self.db.get_paper_drawdown_snapshot(user_id)
+            if snapshot is None:
+                self.db.start_clean_paper_ledger(user_id)
+                snapshot = self.db.get_paper_drawdown_snapshot(user_id)
+            if snapshot is None:
+                raise PaperLedgerNeedsReview("Legacy DryRun ledger needs reconciliation; no balance or peak was changed")
+            state, rows = snapshot
+            marks = {}
+            def get_mark(pair):
+                if pair not in marks:
+                    marks[pair] = self._equity_mark(pair)
+                return marks[pair]
+            return calculate_paper_equity(state, rows, get_mark), state["equity_peak"]
+        cash = finite_number(self.db.get_recorded_balance(user_id))
+        total = cash + sum(self._equity_mark(row["pair"]) * finite_number(row["amount"], positive=True)
+                           for row in self.db.get_open_trades(user_id) if not is_paper_trade(dict(row)))
+        return finite_number(total), self.db.get_equity_peak(user_id)
 
     def _check_max_drawdown(self, user_id):
-        """
-        Check if equity drawdown from peak exceeds limit.
-        Returns (allowed: bool, message: str).
-        If drawdown exceeds limit, auto-trade is stopped globally.
-        """
+        from autotrade.paper_equity import PaperLedgerNeedsReview, finite_number
         try:
-            current_equity = self._calculate_equity(user_id)
-            peak = self.db.get_equity_peak(user_id)
-
-            # Initialize peak if not set or equity is higher
+            operator_paused, owner = self.db.get_trading_hold()
+            if operator_paused or owner is not None:
+                return False, "Trading hold is active"
+            current_equity, peak = self._equity_and_peak(user_id)
+            if peak is not None:
+                peak = finite_number(peak, positive=True)
             if peak is None or current_equity > peak:
-                self.db.set_equity_peak(user_id, current_equity)
-                logger.info(f"📈 Equity peak updated for user {user_id}: {current_equity:,.0f}")
+                if current_equity <= 0:
+                    return False, "Equity has no positive baseline"
+                save = self.db.set_paper_drawdown_peak if Config.AUTO_TRADE_DRY_RUN else self.db.set_equity_peak
+                save(user_id, current_equity)
                 return True, "Peak updated"
-
             drawdown = (peak - current_equity) / peak
             if drawdown >= Config.MAX_DRAWDOWN_PCT:
                 self.is_trading = False
+                self.db.hold_drawdown_for_user(user_id, Config.AUTO_TRADE_DRY_RUN)
+                mode = "DRY RUN" if Config.AUTO_TRADE_DRY_RUN else "REAL"
                 msg = (
-                    f"🚨 <b>CIRCUIT BREAKER TRIGGERED</b>\n\n"
+                    f"🚨 <b>CIRCUIT BREAKER TRIGGERED ({mode})</b>\n\n"
                     f"📉 Drawdown: <code>{drawdown:.1%}</code> (limit <code>{Config.MAX_DRAWDOWN_PCT:.1%}</code>)\n"
                     f"💰 Peak: <code>{Utils.format_currency(peak)}</code>\n"
                     f"💰 Now: <code>{Utils.format_currency(current_equity)}</code>\n\n"
-                    f"⛔ Auto-trade has been STOPPED.\n"
-                    f"Use <code>/reset_drawdown</code> to re-enable after review."
+                    "⛔ AutoTrade dihentikan. Tinjau catatan sebelum memakai /reset_drawdown."
                 )
-                logger.error(f"[CIRCUIT_BREAKER] {msg}")
-                # Notify admins asynchronously
-                # Sanitize HTML to prevent parse-entity errors (Bug Critical #4).
-                msg_safe = sanitize_telegram_html(msg)
+                logger.error("[CIRCUIT_BREAKER] account=%s drawdown=%.1f%% mode=%s", user_id, drawdown * 100, mode)
                 for admin_id in Config.ADMIN_IDS:
-                    try:
-                        asyncio.create_task(
-                            self.app.bot.send_message(chat_id=admin_id, text=msg_safe, parse_mode='HTML')
-                        )
-                    except Exception:
-                        pass
+                    asyncio.create_task(self.app.bot.send_message(
+                        chat_id=admin_id, text=sanitize_telegram_html(msg), parse_mode="HTML"
+                    ))
                 return False, f"Drawdown {drawdown:.1%} exceeds limit"
-
             return True, f"Drawdown {drawdown:.1%} (limit {Config.MAX_DRAWDOWN_PCT:.1%})"
+        except PaperLedgerNeedsReview:
+            return False, "Legacy DryRun ledger needs reconciliation; peak preserved"
         except Exception as e:
-            logger.error(f"❌ Error in max drawdown check: {e}")
-            return True, "Check error, allowing trade"
+            # The next valid snapshot can pass without clearing a real/operator hold.
+            logger.warning("Drawdown check deferred: %s", type(e).__name__)
+            return False, "Equity data unavailable; retry on a valid snapshot"
 
     async def cmd_reset_drawdown(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Admin command: reset equity peak and re-enable auto-trade."""
-        if update.effective_user.id not in Config.ADMIN_IDS:
+        user_id = update.effective_user.id
+        if user_id not in Config.ADMIN_IDS:
             await update.message.reply_text("❌ Admin only!")
             return
-        user_id = list(self.subscribers.keys())[0] if self.subscribers else update.effective_user.id
-        current_equity = self._calculate_equity(user_id)
-        self.db.set_equity_peak(user_id, current_equity)
-        self.is_trading = True
+        if not Config.AUTO_TRADE_DRY_RUN:
+            await update.message.reply_text("Reset ini hanya tersedia untuk DryRun.")
+            return
+        try:
+            _, owner = self.db.get_trading_hold()
+            if owner != user_id:
+                await update.message.reply_text(
+                    "Tidak ada circuit breaker DryRun milik akun ini yang bisa direset."
+                )
+                return
+            equity, _ = self._equity_and_peak(user_id)
+            if equity <= 0:
+                raise ValueError("equity must be positive")
+            if not self.db.confirm_paper_drawdown_reset(user_id, equity):
+                raise ValueError("hold changed")
+        except Exception as e:
+            logger.warning("Drawdown reset refused: %s", type(e).__name__)
+            await update.message.reply_text("Reset ditolak: ekuitas belum bisa diverifikasi.")
+            return
+        # Reset and resume are separate actions. Persist that distinction across reboot.
+        self.is_trading = False
         await update.message.reply_text(
-            f"✅ <b>Drawdown Reset</b>\n\n"
-            f"💰 New equity peak: <code>{Utils.format_currency(current_equity)}</code>\n"
-            f"🔄 Auto-trade re-enabled.\n\n"
-            f"⚠️ Review cause of drawdown before continuing.",
-            parse_mode='HTML'
+            "Puncak DryRun diperbarui setelah verifikasi. AutoTrade tetap berhenti. "
+            "Gunakan /start_trading jika ingin melanjutkan simulasi."
         )
-        logger.info(f"✅ Drawdown reset by admin. New peak: {current_equity:,.0f}. Auto-trade re-enabled.")
 
     async def cmd_dashboard(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Open Crypto Dashboard in browser."""

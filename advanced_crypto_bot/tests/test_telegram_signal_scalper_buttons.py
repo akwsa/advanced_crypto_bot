@@ -103,7 +103,7 @@ class TestTelegramSignalScalperButtons(unittest.TestCase):
     def test_startup_dryrun_autotrade_forces_dryrun_on(self):
         bot = self._bot()
         bot.is_trading = False
-        bot.db = SimpleNamespace(set_auto_trade_mode=Mock())
+        bot.db = SimpleNamespace(set_auto_trade_mode=Mock(), get_trading_hold=Mock(return_value=(False, None)))
         Config.AUTO_TRADE_DRY_RUN = False
 
         bot._enable_startup_dryrun_autotrade()

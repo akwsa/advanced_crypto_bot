@@ -299,16 +299,15 @@ f"• SL at `{level['stop_loss']:,.0f}` (-{((entry_price - level['stop_loss'])/e
         try:
             trade_id = level['trade_id']
             pair = level['pair']
-            full_amount = level.get('amount', 0)
-
-            if not full_amount:
-                trade = self.db.get_trade(trade_id)
-                if trade:
-                    trade_dict = dict(trade) if hasattr(trade, 'keys') else trade
-                    full_amount = trade_dict.get('amount', 0)
-                else:
-                    logger.error(f"Trade {trade_id} not found in database")
-                    return
+            from autotrade.paper_equity import is_paper_trade
+            trade = self.db.get_trade(trade_id)
+            if not trade or is_paper_trade(dict(trade)) != Config.AUTO_TRADE_DRY_RUN:
+                logger.warning("Price-monitor SELL skipped: trade/mode mismatch")
+                level['triggered'] = False
+                if hit_type == 'PARTIAL_TP_1':
+                    level['partial_1_triggered'] = False
+                return
+            full_amount = dict(trade).get("amount", 0)
 
             if full_amount <= 0:
                 logger.error(f"Invalid amount for auto-sell: {full_amount}")
@@ -351,13 +350,19 @@ f"• SL at `{level['stop_loss']:,.0f}` (-{((entry_price - level['stop_loss'])/e
                 order_id = result.get('return', {}).get('order_id', 'N/A')
 
                 # Update trade in database
-                self.db.close_trade(
+                closed = self.db.close_trade(
                     trade_id=trade_id,
                     sell_price=sell_price,
                     sell_amount=amount,
                     order_id=order_id,
                     reason=hit_type
                 )
+
+                if not closed:
+                    level['triggered'] = False
+                    if hit_type == 'PARTIAL_TP_1':
+                        level['partial_1_triggered'] = False
+                    return
 
                 # For partial TP, keep monitoring remaining 50%
                 if hit_type == 'PARTIAL_TP_1':
