@@ -456,16 +456,16 @@ class TestSignalNotificationControls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sent_messages), 1)
         risk_manager.check_daily_loss_limit.assert_called_once()
 
-    async def test_bot_background_notification_filter_blocks_only_hold(self):
+    async def test_bot_background_notification_filter_allows_only_strong_signals(self):
         bot = AdvancedCryptoBot.__new__(AdvancedCryptoBot)
         bot.signal_notification_filter = 'all'
-        self.assertTrue(bot._signal_passes_notification_filter("BUY"))
+        self.assertFalse(bot._signal_passes_notification_filter("BUY"))
         self.assertTrue(bot._signal_passes_notification_filter("STRONG_BUY"))
-        self.assertTrue(bot._signal_passes_notification_filter("SELL"))
+        self.assertFalse(bot._signal_passes_notification_filter("SELL"))
         self.assertTrue(bot._signal_passes_notification_filter("STRONG_SELL"))
         self.assertFalse(bot._signal_passes_notification_filter("HOLD"))
 
-    async def test_signal_on_message_explains_actionable_auto_push(self):
+    async def test_signal_on_message_explains_strong_only_auto_push(self):
         bot = self._bot_for_signal_command()
         context = SimpleNamespace(args=["on"])
 
@@ -473,11 +473,11 @@ class TestSignalNotificationControls(unittest.IsolatedAsyncioTestCase):
             await bot.get_signal(self._update(), context)
 
         text = bot._send_message.await_args.args[2]
-        self.assertIn("BUY/STRONG_BUY", text)
-        self.assertIn("SELL/STRONG_SELL", text)
+        self.assertIn("STRONG_BUY", text)
+        self.assertIn("STRONG_SELL", text)
         self.assertIn("HOLD", text)
 
-    async def test_watched_buy_alert_still_sends_when_notifications_on(self):
+    async def test_watched_buy_alert_is_suppressed(self):
         class _FakeResp:
             status_code = 200
             text = "ok"
@@ -498,9 +498,9 @@ class TestSignalNotificationControls(unittest.IsolatedAsyncioTestCase):
                 "btcidr",
                 signal={"recommendation": "BUY", "ml_confidence": 0.9, "price": 100},
             )
-        post.assert_called_once()
+        post.assert_not_called()
 
-    async def test_watched_sell_alert_sends_when_notifications_on(self):
+    async def test_watched_sell_alert_is_suppressed(self):
         class _FakeResp:
             status_code = 200
             text = "ok"
@@ -521,7 +521,7 @@ class TestSignalNotificationControls(unittest.IsolatedAsyncioTestCase):
                 "btcidr",
                 signal={"recommendation": "SELL", "ml_confidence": 0.9, "price": 100},
             )
-        post.assert_called_once()
+        post.assert_not_called()
 
     async def test_watched_hold_alert_does_not_send_when_notifications_on(self):
         bot = SimpleNamespace(

@@ -300,14 +300,8 @@ def _signal_notifications_enabled(bot):
     return bot._are_signal_notifications_enabled() if hasattr(bot, '_are_signal_notifications_enabled') else getattr(bot, 'signal_notifications_enabled', True)
 
 
-def _signal_passes_filter(bot, recommendation):
-    """Apply Telegram automatic signal alert filter.
-
-    /signal on enables actionable automatic alerts: BUY/STRONG_BUY and
-    SELL/STRONG_SELL. HOLD/neutral signals are suppressed.
-    """
-    rec = (recommendation or '').upper()
-    return rec in ('BUY', 'STRONG_BUY', 'SELL', 'STRONG_SELL')
+def is_strong_telegram_signal(recommendation):
+    return (recommendation or '').strip().upper() in ('STRONG_BUY', 'STRONG_SELL')
 
 
 def _to_positive_float(value):
@@ -506,10 +500,10 @@ async def monitor_strong_signal(bot, pair, signal=None):
     if recommendation not in ["STRONG_BUY", "STRONG_SELL", "BUY", "SELL"]:
         return
 
-    if not _signal_passes_filter(bot, recommendation):
+    if not is_strong_telegram_signal(recommendation):
         logger.info(
             f"🎯 Watched signal alert filtered out for {pair}: {recommendation} "
-            f"(auto Telegram alerts are BUY-only)"
+            f"(policy=strong_only)"
         )
         return
 
@@ -786,11 +780,11 @@ async def _check_trading_opportunity_locked(bot, pair, pair_key, signal):
         last_ml_update[pair_key] = now
         bot.last_ml_update = last_ml_update
     signal_text = bot._format_signal_message_html(signal)
-    notif_filter_pass = _signal_passes_filter(bot, signal["recommendation"])
+    notif_filter_pass = is_strong_telegram_signal(signal["recommendation"])
     if not notif_filter_pass:
         logger.info(
             f"🎯 Auto-trade signal notification filtered out for {pair}: {signal['recommendation']} "
-            f"(filter={getattr(bot, 'signal_notification_filter', 'all')}); trade logic still proceeds"
+            f"(policy=strong_only); trade logic still proceeds"
         )
     if _signal_notifications_enabled(bot) and notif_filter_pass:
         # Build safe Scalper-only action buttons (BUY/SELL) for auto-trade signal alerts.

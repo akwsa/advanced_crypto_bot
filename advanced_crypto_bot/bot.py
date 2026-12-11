@@ -71,6 +71,7 @@ from autotrade.risk_manager import RiskManager
 from autotrade.portfolio import Portfolio
 from autotrade.price_monitor import PriceMonitor
 from autotrade.runtime import (
+    is_strong_telegram_signal,
     analyze_market_intelligence,
     check_trading_opportunity,
     detect_market_regime,
@@ -2249,42 +2250,8 @@ class AdvancedCryptoBot:
         except Exception as e:
             logger.error(f"❌ Failed to save signal notification filter: {e}")
 
-    def _has_open_position(self, pair: str) -> bool:
-        """Return True if an OPEN trade exists for this pair for the admin/owner user.
-
-        Used to decide whether a HOLD signal is meaningful (user actually holds
-        the coin) or noise (user has no position, so "hold" means nothing).
-        """
-        try:
-            user_id = (Config.ADMIN_IDS[0] if getattr(Config, "ADMIN_IDS", None) else None)
-            if user_id is None:
-                return False
-            open_trades = self.db.get_trades_for_pair(user_id, pair)
-            for trade in open_trades:
-                status = trade["status"] if hasattr(trade, "keys") else trade.get("status")
-                if status == "OPEN":
-                    return True
-            return False
-        except Exception as e:
-            logger.debug(f"⚠️ _has_open_position check failed for {pair}: {e}")
-            return False
-
-    def _signal_passes_notification_filter(self, recommendation: str, pair: str = None) -> bool:
-        """Return True if an automatic/background signal alert may be pushed to Telegram.
-
-        Policy (2026-11-28):
-        - Only STRONG_BUY / STRONG_SELL are notified (plain BUY/SELL suppressed).
-        - HOLD is notified ONLY if the user currently holds a position in that pair.
-        - Anything else (plain BUY, SELL, or HOLD with no position) is suppressed.
-        """
-        rec = (recommendation or '').upper()
-        if rec in ('STRONG_BUY', 'STRONG_SELL'):
-            return True
-        if rec == 'HOLD':
-            if not pair:
-                return False
-            return self._has_open_position(pair)
-        return False
+    def _signal_passes_notification_filter(self, recommendation: str) -> bool:
+        return is_strong_telegram_signal(recommendation)
 
     async def _set_signal_notification_filter_cmd(self, update, context, mode: str):
         """Shared handler for admin-only signal notification filter changes."""
@@ -2302,8 +2269,8 @@ class AdvancedCryptoBot:
         on_off = "ON" if self._are_signal_notifications_enabled() else "OFF"
         text = (
             f"✅ <b>Filter notifikasi sinyal disetel</b>\n\n"
-            f"Mode: <b>{label}</b>\n"
-            f"Notifikasi otomatis: <b>{on_off}</b>\n\n"
+            f"Mode tersimpan (lama): <b>{label}</b>\n"
+            f"Notifikasi otomatis: <b>{on_off}</b> (hanya STRONG_BUY dan STRONG_SELL)\n\n"
             f"<i>Ini hanya memengaruhi notifikasi sinyal otomatis. "
             f"Command manual seperti /signal, /signal buy, /signal sell "
             f"(alias /signal_buy dan /signal_sell) tetap menampilkan apa pun.</i>\n\n"
@@ -2337,7 +2304,7 @@ class AdvancedCryptoBot:
         text = (
             "🔔 <b>Status Notifikasi Sinyal</b>\n\n"
             f"• Notif otomatis: <b>{on_off}</b> (atur via <code>/signal on</code> / <code>/signal off</code>)\n"
-            f"• Filter aktif: <b>{label}</b>\n\n"
+            f"• Mode tersimpan (lama): <b>{label}</b>\n\n"
             "<b>Command filter:</b>\n"
             "• <code>/signal_notif buy</code> — hanya BUY / STRONG_BUY\n"
             "• <code>/signal_notif sell</code> — hanya SELL / STRONG_SELL\n"
@@ -2789,11 +2756,11 @@ class AdvancedCryptoBot:
                     logger.debug(f"🔇 Skipping {pair} initial signal: HOLD with low confidence ({confidence:.1%})")
                     return  # Don't send useless HOLD signal
 
-                # Honor STRONG-only + position-aware HOLD policy
-                if not self._signal_passes_notification_filter(recommendation, pair):
+                # Only push strong automatic signals
+                if not self._signal_passes_notification_filter(recommendation):
                     logger.info(
                         f"🎯 Initial signal alert filtered out for {pair}: {recommendation} "
-                        f"(policy=strong_only_plus_held_hold)"
+                        f"(policy=strong_only)"
                     )
                     return
 
@@ -2929,11 +2896,11 @@ class AdvancedCryptoBot:
                     logger.debug(f"🔇 Skipping {pair} signal: HOLD with low confidence ({confidence:.1%})")
                     return  # Don't send useless HOLD signal
 
-                # Honor STRONG-only + position-aware HOLD policy
-                if not self._signal_passes_notification_filter(recommendation, pair):
+                # Only push strong automatic signals
+                if not self._signal_passes_notification_filter(recommendation):
                     logger.info(
                         f"🎯 Background initial signal filtered out for {pair}: {recommendation} "
-                        f"(policy=strong_only_plus_held_hold)"
+                        f"(policy=strong_only)"
                     )
                     return
 
@@ -3604,7 +3571,7 @@ class AdvancedCryptoBot:
                 text = (
                     "🔔 <b>Signal Notification: ON</b>\n\n"
                     "Bot akan mengirim notifikasi otomatis untuk signal actionable: "
-                    "<b>BUY/STRONG_BUY</b> dan <b>SELL/STRONG_SELL</b>.\n"
+                    "<b>STRONG_BUY</b> dan <b>STRONG_SELL</b>.\n"
                     "Signal <b>HOLD</b> tetap difilter/tidak dikirim otomatis."
                 )
             else:
