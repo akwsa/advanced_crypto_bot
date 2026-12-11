@@ -130,7 +130,7 @@ def _register_command_group(app, commands, bot=None, allow_unauthorized=None):
             )
         if _command_limiter is not None:
             handler_callback = rate_limited_command(command, handler_callback, limiter=_command_limiter)
-        app.add_handler(CommandHandler(command, handler_callback))
+        app.add_handler(CommandHandler(command, handler_callback, block=command != "chart"))
 
 
 def register_bot_handlers(bot):
@@ -169,6 +169,7 @@ def register_bot_handlers(bot):
     _register_command_group(app, [
         ("price", bot.price),
         ("signal", bot.get_signal),
+        ("chart", bot.cmd_chart),
         ("signals", bot.signals),
         ("signal_buy", bot.signal_buy_only),
         ("signal_sell", bot.signal_sell_only),

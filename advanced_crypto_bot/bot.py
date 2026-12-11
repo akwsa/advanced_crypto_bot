@@ -3550,6 +3550,11 @@ class AdvancedCryptoBot:
             logger.error(f"Error fetching price for {pair}: {e}")
             await self._send_message(update, context, f"❌ Error: {str(e)}")
     
+    async def cmd_chart(self, update, context):
+        from bot_parts.chart_command import handle_chart
+
+        await handle_chart(self, update, context)
+
     async def get_signal(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Generate and send trading signal for a pair"""
         if not context.args:

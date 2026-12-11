@@ -12,6 +12,7 @@ TELEGRAM_BOT_COMMANDS = (
     ("signal", "Sinyal pair / on-off notif"),
     ("signals", "Sinyal semua watchlist"),
     ("price", "Cek harga pair"),
+    ("chart", "Grafik 15 menit: XRP atau EDEN"),
     ("scan", "Scan peluang market"),
     ("balance", "Saldo dan posisi"),
     ("portfolio", "Ringkasan portfolio"),

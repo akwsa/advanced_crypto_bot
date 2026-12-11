@@ -44,3 +44,12 @@ evidence go into SQLite, one decision per pair and candle close. A
 `would_notify` result is research evidence only, not a notification. It can
 take over an hour of continuous collection to have usable order-flow data.
 No record outside the closed-candle refresh window is expected.
+
+## Grafik di Telegram
+
+Kirim `/chart XRP` atau `/chart EDEN` ke bot yang sudah memberi Anda akses.
+Bot membalas dengan PNG candle 15 menit, zona support/resistance, status
+pola, dan waktu candle terakhir (WIB). Grafik memakai candle tertutup
+dari API publik. Jika data kurang lengkap, bot memberi tahu tanpa gambar.
+Ini bukan perintah order atau konfirmasi arus transaksi 5/15/60 menit.
+Tidak ada pengiriman grafik otomatis.
