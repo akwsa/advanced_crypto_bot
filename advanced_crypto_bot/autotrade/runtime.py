@@ -12,7 +12,7 @@ import logging
 import os
 import random
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import requests
@@ -1602,10 +1602,12 @@ async def _check_trading_opportunity_locked(bot, pair, pair_key, signal):
         pair_trades = [t for t in open_trades if t["pair"] == pair]
         if pair_trades:
             logger.info(f"🔴 SELL signal for {pair} - {len(pair_trades)} open position(s) found, executing auto-sell")
-            await execute_auto_sell(bot, pair, signal, current_price, user_id, is_dry_run)
+            closed_paper_ids = await execute_auto_sell(bot, pair, signal, current_price, user_id, is_dry_run)
             if Config.RL_ENABLED and Config.RL_UPDATE_REWARD:
                 for trade in pair_trades:
                     trade_dict = dict(trade) if hasattr(trade, "keys") else trade
+                    if is_dry_run and trade_dict.get("id") not in closed_paper_ids:
+                        continue
                     entry = trade_dict.get("price", 0)
                     if entry > 0:
                         pnl_pct = ((current_price - entry) / entry) * 100
@@ -1929,7 +1931,48 @@ def detect_market_regime(bot, pair):
     return result
 
 
+_PAPER_POST_FILL_GRACE_SECONDS = 600
+
+
+def _paper_sell_grace_remaining(bot, trade, signal, last_price, sell_price, pnl, *, now=None):
+    """Only defer an ordinary paper AutoTrade loss, never a protective exit."""
+    if (signal.get("recommendation") != "SELL"
+            or trade.get("signal_source") != "auto"
+            or trade.get("type") != "BUY"):
+        return 0
+    from autotrade.paper_equity import finite_number
+
+    try:
+        if finite_number(pnl) >= 0:
+            return 0
+        opened_at = datetime.fromisoformat(str(trade["opened_at"]))
+        # SQLite CURRENT_TIMESTAMP is UTC even on a non-UTC host.
+        if opened_at.tzinfo is None:
+            opened_at = opened_at.replace(tzinfo=timezone.utc)
+        age = ((now or datetime.now(timezone.utc)) - opened_at).total_seconds()
+        if not 0 <= age < _PAPER_POST_FILL_GRACE_SECONDS:
+            return 0
+
+        monitor = bot.price_monitor
+        key = f"{trade['user_id']}_{trade['id']}"
+        level = monitor.price_levels[key]
+        if level.get("pair") != trade.get("pair") or level.get("triggered"):
+            return 0
+        stop = finite_number(level["stop_loss"], positive=True)
+        trailing = monitor.trailing_stops.get(key, {})
+        if trailing.get("is_active"):
+            stop = max(stop, finite_number(trailing["trailing_stop_price"], positive=True))
+        if min(finite_number(last_price, positive=True),
+               finite_number(sell_price, positive=True)) <= stop:
+            return 0
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return 0
+
+    return _PAPER_POST_FILL_GRACE_SECONDS - age
+
+
 async def execute_auto_sell(bot, pair, signal, current_price, user_id, is_dry_run):
+    closed_paper_ids = set()
     try:
         from autotrade.paper_equity import allocated_entry_fee, is_paper_trade
         open_trades = bot.db.get_open_trades(user_id)
@@ -1937,7 +1980,7 @@ async def execute_auto_sell(bot, pair, signal, current_price, user_id, is_dry_ru
                        and is_paper_trade(dict(t)) == bool(is_dry_run)]
         if not pair_trades:
             logger.debug(f"⏸️ No open position for {pair}, skipping SELL")
-            return
+            return closed_paper_ids
 
         for trade in pair_trades:
             trade_dict = dict(trade) if hasattr(trade, "keys") else trade
@@ -1949,10 +1992,12 @@ async def execute_auto_sell(bot, pair, signal, current_price, user_id, is_dry_ru
                 continue
 
             sell_price = current_price
+            has_fresh_bid = False
             try:
                 fresh_ticker = bot.indodax.get_ticker(pair)
                 if fresh_ticker:
                     sell_price = fresh_ticker["bid"]
+                    has_fresh_bid = True
                     logger.info(f"🔄 Fresh sell price for {pair}: {sell_price}")
             except Exception:
                 logger.warning(f"⚠️ Failed to get fresh sell price for {pair}, using signal price")
@@ -1975,6 +2020,13 @@ async def execute_auto_sell(bot, pair, signal, current_price, user_id, is_dry_ru
             pnl_pct = ((pnl / invested) * 100) if invested > 0 else 0.0
 
             if is_dry_run:
+                remaining = _paper_sell_grace_remaining(
+                    bot, trade_dict, signal, current_price, sell_price, pnl,
+                ) if has_fresh_bid else 0
+                if remaining:
+                    logger.info("[PAPER_SELL_GRACE] %s trade=%s seconds_left=%.0f pnl=%+.2f",
+                                pair, trade_id, remaining, pnl)
+                    continue
                 simulated_order_id = f"DRY-SELL-{random.randint(100000, 999999)}"
                 closed = bot.db.close_trade(
                     trade_id=trade_id,
@@ -1988,6 +2040,7 @@ async def execute_auto_sell(bot, pair, signal, current_price, user_id, is_dry_ru
                 if not closed:
                     logger.warning("Paper SELL could not be recorded; position monitoring retained")
                     continue
+                closed_paper_ids.add(trade_id)
                 bot.price_monitor.remove_price_level(user_id, trade_id)
                 text = f"""
 🧪 **DRY RUN: SIMULATED SELL** 🧪
@@ -2038,6 +2091,7 @@ async def execute_auto_sell(bot, pair, signal, current_price, user_id, is_dry_ru
                     logger.error(f"❌ Auto-sell order failed for {pair}: {result}")
     except Exception as e:
         logger.error(f"❌ Auto-sell execution error for {pair}: {e}")
+    return closed_paper_ids
 
 
 def _record_trade_outcome_to_kelly(bot, pair, pnl_pct):
