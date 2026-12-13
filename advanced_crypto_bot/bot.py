@@ -577,12 +577,29 @@ class AdvancedCryptoBot:
         from core.liquid_universe import fetch_liquid_rank, REFRESH_SECONDS
 
         async with self._liquid_rank_lock:
-            last, ranked = self._liquid_universe.snapshot
-            if last is not None and time.monotonic()-last < REFRESH_SECONDS:
+            universe = self._liquid_universe
+            paper = bool(Config.AUTO_TRADE_DRY_RUN)
+            last, ranked = universe.snapshot
+            if universe.paper_rank != paper:
+                universe.snapshot = (None, ())
+            elif last is not None and time.monotonic() - last < REFRESH_SECONDS:
                 return ranked
-            ranked = await asyncio.to_thread(fetch_liquid_rank, self.indodax.get_all_tickers)
-            self._liquid_universe.snapshot = (time.monotonic(), ranked)
-            logger.info("[LIQUID_TOP10] %s", ", ".join(f"{p.pair}:{p.recent_trades}/15m" for p in ranked))
+            started = time.monotonic()
+            ranked = await asyncio.to_thread(
+                fetch_liquid_rank, self.indodax.get_all_tickers, paper=paper,
+                fee=Config.TRADING_FEE_RATE, buffer=Config.DRYRUN_SLIPPAGE_PCT,
+            )
+            if paper != bool(Config.AUTO_TRADE_DRY_RUN):
+                raise ValueError("AutoTrade mode changed during liquidity refresh")
+            universe.paper_rank = paper
+            universe.snapshot = (started, ranked)
+            if paper:
+                logger.info("[PAPER_LIQUID_RANK] count=%s %s", len(ranked), ", ".join(
+                    f"{p.pair}:{p.recent_trades}/15m:{p.recent_idr:.0f}IDR/{p.round_trip_cost:.3%}"
+                    for p in ranked
+                ))
+            else:
+                logger.info("[LIQUID_TOP10] %s", ", ".join(f"{p.pair}:{p.recent_trades}/15m" for p in ranked))
             return ranked
 
     async def _run_liquid_rotation(self):
@@ -8667,6 +8684,25 @@ It uses its own analysis (RSI, MACD, Volume, MA, Bollinger).
                     if market_price is None:
                         market_price = current_price_data.get('last')
 
+                    book_fill = None
+                    paper_universe = getattr(self, "_liquid_universe", None)
+                    if (market_price and market_price <= limit_price and not trade_id
+                            and paper_universe is not None):
+                        from core.liquid_universe import pair_key
+                        from core.paper_liquidity import check_fresh_book
+
+                        if (Config.AUTO_TRADE_DRY_RUN and paper_universe.paper_rank is True
+                                and paper_universe.allows(pair)):
+                            book = await asyncio.to_thread(
+                                check_fresh_book, pair_key(pair), order["amount"],
+                                Config.TRADING_FEE_RATE, Config.DRYRUN_SLIPPAGE_PCT,
+                            )
+                            if (book.allowed and Config.AUTO_TRADE_DRY_RUN and paper_universe.paper_rank is True
+                                    and paper_universe.allows(pair)):
+                                book_fill = book.buy_vwap * (1 + max(Config.DRYRUN_SLIPPAGE_PCT, 0.001))
+                        if not book_fill or book_fill > limit_price:
+                            logger.info("[PAPER_LIQUID_PENDING] %s waiting for eligible rank and fillable book", pair)
+                            market_price = None
                     if market_price and market_price <= limit_price:
                         meta = {}
                         try:
@@ -8677,7 +8713,7 @@ It uses its own analysis (RSI, MACD, Volume, MA, Bollinger).
                             meta = {}
                         # Calculate realistic fill price with slippage for all cases
                         slippage_pct = float(getattr(Config, 'DRYRUN_SLIPPAGE_PCT', 0.001) or 0.001)
-                        fill_price = float(limit_price) * (1 + slippage_pct)
+                        fill_price = book_fill or float(limit_price) * (1 + slippage_pct)
                         if not trade_id:
                             fee_rate = float(getattr(Config, 'TRADING_FEE_RATE', 0.003) or 0.003)
                             amount = float(order.get('amount') or 0)
@@ -8734,7 +8770,7 @@ It uses its own analysis (RSI, MACD, Volume, MA, Bollinger).
                         # Simulate cancel
                         self.db.update_pending_order_cancelled(
                             db_id,
-                            notes=f"[DRY RUN] Cancelled after {elapsed_minutes:.0f}m (market {market_price:,.0f} > limit {limit_price:,.0f})"
+                            notes=f"[DRY RUN] Cancelled after {elapsed_minutes:.0f}m: no eligible fill at limit {limit_price:,.0f}"
                         )
                         if trade_id:
                             self.db.close_trade(trade_id=trade_id, sell_price=limit_price, sell_amount=order['amount'], order_id=order_id, reason="LIMIT_NOT_FILLED_TIMEOUT")

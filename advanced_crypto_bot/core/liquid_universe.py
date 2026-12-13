@@ -3,6 +3,7 @@ import logging
 import math
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass
 
 import requests
@@ -36,10 +37,15 @@ class RankedPair:
     pair: str
     volume: float
     recent_trades: int
+    round_trip_cost: float | None = None
+    recent_idr: float = 0.0
+    hour_trades: int = 0
+    hour_idr: float = 0.0
 
 class LiquidUniverse:
     def __init__(self):
         self.snapshot = (None, ())
+        self.paper_rank = None
 
     def current(self, now=None):
         last, rows = self.snapshot
@@ -49,7 +55,9 @@ class LiquidUniverse:
     def allows(self, symbol):
         return any(r.pair == pair_key(symbol) for r in self.current())
 
-def fetch_liquid_rank(get_tickers, session_factory=requests.Session, clock=time.time):
+def fetch_liquid_rank(get_tickers, session_factory=requests.Session, clock=time.time, *,
+                      paper=False, fee=0.003, buffer=0.001):
+    from core.paper_liquidity import PAPER_PAIR_LIMIT, evaluate_book, measure_activity, request_public_book
     raw = get_tickers()
     if not raw:
         raise ValueError("ticker snapshot unavailable")
@@ -66,7 +74,7 @@ def fetch_liquid_rank(get_tickers, session_factory=requests.Session, clock=time.
     if not candidates:
         raise ValueError("no eligible IDR ticker data")
     observations, success = [], 0
-    now = clock()
+    rejected = Counter()
     with session_factory() as session:
         for key in candidates:
             try:
@@ -75,14 +83,40 @@ def fetch_liquid_rank(get_tickers, session_factory=requests.Session, clock=time.
                 if res.status_code == 429:
                     raise RuntimeError("public trade API rate limit; retain previous ranking")
                 res.raise_for_status()
-                recent = trade_count(res.json(), now)
+                rows = res.json()
+                now = clock()
+                if paper:
+                    activity = measure_activity(rows, now)
+                    if not activity.qualifies():
+                        rejected['trade_activity'] += 1
+                        success += 1
+                        continue
+                    book = evaluate_book(request_public_book(session, key), fee=fee, buffer=buffer)
+                    if not book.allowed:
+                        rejected[book.reason] += 1
+                    if book.reason in ("book_unavailable", "book_invalid"):
+                        continue
+                    success += 1
+                    if book.allowed:
+                        observations.append(RankedPair(key, volumes[key], activity.recent_trades, book.cost,
+                                                       activity.recent_idr, activity.hour_trades, activity.hour_idr))
+                    continue
+                recent = trade_count(rows, now)
             except (requests.RequestException, ValueError, TypeError, KeyError, OverflowError):
+                if paper:
+                    rejected['feed_error'] += 1
                 continue
             success += 1
             if recent >= MIN_RECENT_TRADES:
                 observations.append(RankedPair(key,volumes[key],recent))
-    if success < math.ceil(len(candidates)*0.75) or not observations:
+    if paper:
+        logger.info('[PAPER_LIQUID_SCAN] candidates=%s observed=%s passed=%s rejected=%s',
+                    len(candidates), success, len(observations), dict(sorted(rejected.items())))
+    if success < math.ceil(len(candidates)*0.75) or (not paper and not observations):
         raise ValueError("insufficient recent trade coverage")
+    if paper:
+        return tuple(sorted(observations, key=lambda r: (r.round_trip_cost, -r.recent_trades,
+                                                         -r.recent_idr, -r.volume, r.pair))[:PAPER_PAIR_LIMIT])
     return tuple(sorted(observations,key=lambda r:(-r.recent_trades,-r.volume,r.pair))[:PAIR_LIMIT])
 
 def monitored_pairs(ranked, protected):

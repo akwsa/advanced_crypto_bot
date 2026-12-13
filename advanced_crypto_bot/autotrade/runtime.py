@@ -441,6 +441,9 @@ async def process_price_update_signal_tasks(bot, pair):
 def _auto_promote_pair(bot, pair):
     """Auto-add a watched pair to auto_trade_pairs on BUY/STRONG_BUY signal."""
     pair_norm = _normalize_pair(pair)
+    universe = getattr(bot, "_liquid_universe", None)
+    if Config.AUTO_TRADE_DRY_RUN and universe is not None and not universe.allows(pair):
+        return
     if Config.AUTOTRADE_LIQUIDITY_WHITELIST and pair_norm not in set(Config.AUTOTRADE_LIQUIDITY_WHITELIST):
         return
     if _is_autotrade_liquidity_blacklisted(bot, pair):
@@ -788,6 +791,9 @@ async def _check_trading_opportunity_locked(bot, pair, pair_key, signal):
     # met"), and autotrade then skips them as "Weak signal". Result: 0
     # entries despite strong ML+TA agreement.
     effective_rec = signal.get("pre_sr_recommendation") or signal["recommendation"]
+    if (is_dry_run and getattr(bot, "_liquid_universe", None) is not None
+            and effective_rec in ("BUY", "STRONG_BUY")):
+        effective_rec = signal["recommendation"] if signal["recommendation"] in ("BUY", "STRONG_BUY") else "HOLD"
     if effective_rec not in ["STRONG_BUY", "BUY", "STRONG_SELL", "SELL"]:
         # Promoted DEBUG → INFO supaya setiap scan yang berakhir tanpa entry
         # tetap punya audit trail. Sebelum patch ini, ~73% scan DRY RUN
@@ -914,8 +920,8 @@ async def _check_trading_opportunity_locked(bot, pair, pair_key, signal):
 
     if signal["recommendation"] in ["BUY", "STRONG_BUY"]:
         universe = getattr(bot, "_liquid_universe", None)
-        if universe is not None and not universe.allows(pair):
-            logger.info("[LIQUID_TOP10] new BUY skipped for %s: outside current ranking", pair)
+        if universe is not None and (universe.paper_rank != bool(is_dry_run) or not universe.allows(pair)):
+            logger.info("[LIQUID_RANK] new BUY skipped for %s: outside current ranking", pair)
             return
         # Authoritative pre-entry gate. Previously this runtime bypassed
         # TradingEngine.should_execute_trade(), so real entries could ignore
@@ -1397,14 +1403,30 @@ async def _check_trading_opportunity_locked(bot, pair, pair_key, signal):
         )
 
         if is_dry_run:
+            from core.paper_liquidity import check_fresh_book
+
+            if universe is not None:
+                book = await asyncio.to_thread(
+                    check_fresh_book, pair_key, amount, Config.TRADING_FEE_RATE, Config.DRYRUN_SLIPPAGE_PCT
+                )
+                if (not book.allowed or universe.paper_rank is not True
+                        or not universe.allows(pair) or not Config.AUTO_TRADE_DRY_RUN):
+                    logger.info("[PAPER_LIQUID_ENTRY] %s blocked: %s",
+                                pair, book.reason if not book.allowed else "rank_or_mode_changed")
+                    return
+                fill_price = book.buy_vwap
+                if fill_price > signal_entry_price * (1 + Config.AUTOTRADE_CHASE_THRESHOLD_PCT / 100.0):
+                    logger.info("[PAPER_LIQUID_ENTRY] %s blocked: executable ask above chase ceiling", pair)
+                    return
+                logger.info("[PAPER_LIQUID_ENTRY] %s passed, round-trip estimate %.3f%%",
+                            pair, 100 * book.cost)
+            else:
+                try:
+                    _, ask, last = _extract_bid_ask_from_ticker(bot.indodax.get_ticker(pair))
+                    fill_price = ask or last or current_price
+                except Exception:
+                    fill_price = current_price
             simulated_order_id = f"DRY-{random.randint(100000, 999999)}"
-            fill_price = None
-            try:
-                fill_ticker = bot.indodax.get_ticker(pair)
-                _, ask, last = _extract_bid_ask_from_ticker(fill_ticker)
-                fill_price = ask or last or current_price
-            except Exception:
-                fill_price = current_price
 
             # DRY RUN realism: apply simulated slippage to fill price (BUY pays more)
             slippage_pct = float(getattr(Config, "DRYRUN_SLIPPAGE_PCT", 0.001) or 0.001)
