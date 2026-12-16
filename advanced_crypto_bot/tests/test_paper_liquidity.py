@@ -105,3 +105,11 @@ async def test_pending_keeps_monitoring_but_cannot_fill_outside_current_rank(mon
     bot.db.add_trade.assert_not_called()
     bot.db.update_pending_order_filled.assert_not_called()
     bot.db.update_pending_order_cancelled.assert_not_called()
+
+
+def test_limit_guard_checks_each_buffered_ask_not_just_average():
+    depth = {"bids": [[99800, 10]], "asks": [[99900, 0.9], [100500, 10]]}
+    assert evaluate_book(depth, amount=1).allowed
+    assert not evaluate_book(depth, amount=1, buy_limit=100000).allowed
+    checked = evaluate_book(depth, amount=0.9, buy_limit=100000)
+    assert checked.allowed and checked.buy_vwap == 99900

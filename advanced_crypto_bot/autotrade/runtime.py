@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 import requests
 
+from autotrade.paper_fill_guard import buy_within_limit
 from signals.telegram_alert_policy import check_automatic_signal_alert
 from signals.telegram_order_flow import check_telegram_order_flow, needs_order_flow
 
@@ -1405,31 +1406,24 @@ async def _check_trading_opportunity_locked(bot, pair, pair_key, signal):
         if is_dry_run:
             from core.paper_liquidity import check_fresh_book
 
-            if universe is not None:
-                book = await asyncio.to_thread(
-                    check_fresh_book, pair_key, amount, Config.TRADING_FEE_RATE, Config.DRYRUN_SLIPPAGE_PCT
-                )
-                if (not book.allowed or universe.paper_rank is not True
-                        or not universe.allows(pair) or not Config.AUTO_TRADE_DRY_RUN):
-                    logger.info("[PAPER_LIQUID_ENTRY] %s blocked: %s",
-                                pair, book.reason if not book.allowed else "rank_or_mode_changed")
-                    return
-                fill_price = book.buy_vwap
-                if fill_price > signal_entry_price * (1 + Config.AUTOTRADE_CHASE_THRESHOLD_PCT / 100.0):
-                    logger.info("[PAPER_LIQUID_ENTRY] %s blocked: executable ask above chase ceiling", pair)
-                    return
-                logger.info("[PAPER_LIQUID_ENTRY] %s passed, round-trip estimate %.3f%%",
-                            pair, 100 * book.cost)
-            else:
-                try:
-                    _, ask, last = _extract_bid_ask_from_ticker(bot.indodax.get_ticker(pair))
-                    fill_price = ask or last or current_price
-                except Exception:
-                    fill_price = current_price
+            book = await asyncio.to_thread(
+                check_fresh_book, pair_key, amount, Config.TRADING_FEE_RATE, Config.DRYRUN_SLIPPAGE_PCT,
+                buy_limit=entry_zone_price,
+            )
+            if (not Config.AUTO_TRADE_DRY_RUN
+                    or (universe is not None and (universe.paper_rank is not True or not universe.allows(pair)))):
+                logger.info("[PAPER_LIQUID_ENTRY] %s blocked: rank_or_mode_changed", pair)
+                return
+            fill_price = book.buy_vwap if book.allowed else 0.0
+            if book.allowed and fill_price > signal_entry_price * (1 + Config.AUTOTRADE_CHASE_THRESHOLD_PCT / 100.0):
+                logger.info("[PAPER_LIQUID_ENTRY] %s blocked: executable ask above chase ceiling", pair)
+                return
+            if not book.allowed:
+                logger.info("[PAPER_LIQUID_ENTRY] %s pending: no executable depth (%s)", pair, book.reason)
             simulated_order_id = f"DRY-{random.randint(100000, 999999)}"
 
             # DRY RUN realism: apply simulated slippage to fill price (BUY pays more)
-            slippage_pct = float(getattr(Config, "DRYRUN_SLIPPAGE_PCT", 0.001) or 0.001)
+            slippage_pct = max(float(getattr(Config, "DRYRUN_SLIPPAGE_PCT", 0.001) or 0.001), 0.001)
             fill_price_raw = fill_price
             fill_price = fill_price * (1 + slippage_pct)
             logger.debug(
@@ -1437,16 +1431,7 @@ async def _check_trading_opportunity_locked(bot, pair, pair_key, signal):
                 f"slipped={fill_price:,.0f} (+{slippage_pct*100:.2f}%)"
             )
 
-            # DRY RUN fill logic: fill immediately if market price is within
-            # reasonable distance of entry zone (simulates realistic limit fill).
-            # In real trading, limit orders near market typically fill quickly.
-            # Threshold: fill if ask is within 1% above entry_zone_price.
-            # This is generous to ensure DRY RUN generates enough trades for evaluation.
-            fill_threshold_pct = 0.01  # 1% tolerance for immediate fill in DRY RUN
-            fill_distance = (fill_price - entry_zone_price) / entry_zone_price if entry_zone_price > 0 else 999
-            can_fill_immediately = fill_price <= entry_zone_price or fill_distance <= fill_threshold_pct
-
-            if fill_price is not None and can_fill_immediately:
+            if buy_within_limit(fill_price, entry_zone_price):
                 if amount <= 0 or total <= 0:
                     logger.warning(f"🛡️ [DRY RUN] {pair}: amount={amount} atau total={total} <= 0, skip fill")
                     return

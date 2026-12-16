@@ -8668,42 +8668,44 @@ It uses its own analysis (RSI, MACD, Volume, MA, Bollinger).
                 is_dry_run = order_id.startswith('DRY-')
 
                 if is_dry_run:
+                    from autotrade.paper_fill_guard import buy_within_limit
+
                     # DRY RUN realistic fill simulation:
                     # Use ASK price (not last) — limit BUY only fills when ask <= limit
-                    current_price_data = self.price_data.get(pair, {})
                     market_price = None
                     try:
                         ticker = self.indodax.get_ticker(pair)
                         if ticker:
                             # Prefer ask (sell) for BUY fill realism
                             ask_price = ticker.get('sell') or ticker.get('ask')
-                            last_price = ticker.get('last')
-                            market_price = float(ask_price) if ask_price else (float(last_price) if last_price else None)
+                            market_price = float(ask_price) if ask_price else None
                     except Exception:
                         pass
-                    if market_price is None:
-                        market_price = current_price_data.get('last')
-
                     book_fill = None
                     paper_universe = getattr(self, "_liquid_universe", None)
-                    if (market_price and market_price <= limit_price and not trade_id
-                            and paper_universe is not None):
+                    if market_price and market_price <= limit_price and not trade_id:
                         from core.liquid_universe import pair_key
                         from core.paper_liquidity import check_fresh_book
 
-                        if (Config.AUTO_TRADE_DRY_RUN and paper_universe.paper_rank is True
-                                and paper_universe.allows(pair)):
+                        def rank_allows():
+                            return paper_universe is None or (
+                                paper_universe.paper_rank is True and paper_universe.allows(pair)
+                            )
+
+                        if Config.AUTO_TRADE_DRY_RUN and rank_allows():
                             book = await asyncio.to_thread(
                                 check_fresh_book, pair_key(pair), order["amount"],
                                 Config.TRADING_FEE_RATE, Config.DRYRUN_SLIPPAGE_PCT,
+                                buy_limit=limit_price,
                             )
-                            if (book.allowed and Config.AUTO_TRADE_DRY_RUN and paper_universe.paper_rank is True
-                                    and paper_universe.allows(pair)):
+                            if book.allowed and Config.AUTO_TRADE_DRY_RUN and rank_allows():
                                 book_fill = book.buy_vwap * (1 + max(Config.DRYRUN_SLIPPAGE_PCT, 0.001))
-                        if not book_fill or book_fill > limit_price:
+                        if not buy_within_limit(book_fill, limit_price):
                             logger.info("[PAPER_LIQUID_PENDING] %s waiting for eligible rank and fillable book", pair)
                             market_price = None
-                    if market_price and market_price <= limit_price:
+                    slippage_pct = max(float(getattr(Config, 'DRYRUN_SLIPPAGE_PCT', 0.001) or 0.001), 0.001)
+                    fill_price = book_fill or (market_price * (1 + slippage_pct) if market_price else 0.0)
+                    if buy_within_limit(fill_price, limit_price):
                         meta = {}
                         try:
                             raw_notes = order.get('notes') if hasattr(order, 'get') else None
@@ -8711,9 +8713,6 @@ It uses its own analysis (RSI, MACD, Volume, MA, Bollinger).
                                 meta = json.loads(raw_notes)
                         except Exception:
                             meta = {}
-                        # Calculate realistic fill price with slippage for all cases
-                        slippage_pct = float(getattr(Config, 'DRYRUN_SLIPPAGE_PCT', 0.001) or 0.001)
-                        fill_price = book_fill or float(limit_price) * (1 + slippage_pct)
                         if not trade_id:
                             fee_rate = float(getattr(Config, 'TRADING_FEE_RATE', 0.003) or 0.003)
                             amount = float(order.get('amount') or 0)

@@ -1,0 +1,5 @@
+{"type":"signal","ts":1700000000,"pair":"BTCIDR","id":"btc-01","action":"BUY","limit":100000}
+{"type":"review","ts":1700000001,"id":"btc-01","allow":true}
+{"type":"book","ts":1700000002,"book_ts":1700000002,"pair":"BTCIDR","bids":[[99700,20]],"asks":[[99900,20]]}
+{"type":"signal","ts":1700000010,"pair":"BTCIDR","id":"btc-02","action":"SELL"}
+{"type":"book","ts":1700000011,"book_ts":1700000011,"pair":"BTCIDR","bids":[[101000,20]],"asks":[[101200,20]]}

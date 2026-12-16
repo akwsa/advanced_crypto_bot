@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import requests
 
+from autotrade.paper_fill_guard import buy_within_limit
 from autotrade.paper_quick_exit import BUY_FEE_FLOOR, SELL_FEE_FLOOR
 
 PUBLIC_DEPTH = "https://api.indodax.com/api/v2/depth"
@@ -105,7 +106,7 @@ def _walk(levels, amount):
     return None
 
 
-def evaluate_book(book, *, amount=None, notional=REFERENCE_IDR, fee=0.003, buffer=BUFFER):
+def evaluate_book(book, *, amount=None, notional=REFERENCE_IDR, fee=0.003, buffer=BUFFER, buy_limit=None):
     if not isinstance(book, dict):
         return BookCheck("book_unavailable")
     try:
@@ -121,12 +122,14 @@ def evaluate_book(book, *, amount=None, notional=REFERENCE_IDR, fee=0.003, buffe
     size = _positive(amount if amount is not None else _positive(notional) / ask)
     if not size:
         return BookCheck("invalid_size")
-    buy, sell = _walk(asks, size), _walk(bids, size)
-    if buy is None or sell is None:
-        return BookCheck("insufficient_two_sided_depth", spread=spread)
     fee, buffer = _positive(fee), max(_positive(buffer), BUFFER)
     if fee >= 1 or buffer >= 1:
         return BookCheck("invalid_cost_settings")
+    if buy_limit is not None:
+        asks = [(p, q) for p, q in asks if buy_within_limit(p * (1 + buffer), buy_limit)]
+    buy, sell = _walk(asks, size), _walk(bids, size)
+    if buy is None or sell is None:
+        return BookCheck("insufficient_two_sided_depth", spread=spread)
     cost = 1 - (sell * (1 - buffer) * (1 - max(fee, SELL_FEE_FLOOR))) / (
         buy * (1 + buffer) * (1 + max(fee, BUY_FEE_FLOOR))
     )
@@ -143,7 +146,7 @@ def request_public_book(session, pair):
     return response.json()
 
 
-def check_fresh_book(pair, amount, fee, buffer):
+def check_fresh_book(pair, amount, fee, buffer, *, buy_limit=None):
     started = time.monotonic()
     try:
         with requests.Session() as session:
@@ -152,4 +155,4 @@ def check_fresh_book(pair, amount, fee, buffer):
         return BookCheck("book_unavailable")
     if time.monotonic() - started > 5:
         return BookCheck("book_stale")
-    return evaluate_book(book, amount=amount, fee=fee, buffer=buffer)
+    return evaluate_book(book, amount=amount, fee=fee, buffer=buffer, buy_limit=buy_limit)
