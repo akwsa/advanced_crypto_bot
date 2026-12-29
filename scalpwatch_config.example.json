@@ -1,0 +1,1 @@
+{"allowed_user_ids":[],"database":"data/scalpwatch.sqlite3","future_tolerance_seconds":5,"idle_poll_seconds":2,"market_timeout_seconds":5,"max_active_per_user":20,"max_backoff_seconds":60,"max_quote_age_seconds":15,"poll_seconds":2,"telegram_poll_seconds":15,"telegram_timeout_seconds":25}
